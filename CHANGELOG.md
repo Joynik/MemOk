@@ -1,0 +1,44 @@
+# Changelog
+
+## Unreleased
+
+## 0.1.0 — 2026-12-12
+
+### Added
+
+- Create a default MemOk configuration on first launch.
+- Open the configuration in the configured terminal editor.
+- Serve MCP tools for vault browsing, literal search, wikilinks, and recent changes.
+- Allow MCP clients to write and append notes when explicitly enabled.
+- Probe the configured Ollama embedding model with `memok status`.
+- Build and inspect a Qdrant index with overlapping passages from configured vaults.
+- Search indexed notes by meaning, keywords, or both, with optional linked-note expansion.
+- Optionally reorder search results with an Ollama generation model.
+- Update the index automatically while MCP is running and retry after service failures.
+- Report indexing state to CLI and MCP clients.
+- Store and search the note index in PostgreSQL with pgvector.
+- Create, verify, and activate a separate index when changing database or embedding model.
+- Serve a local dashboard for search, index management, and aggregate search metrics.
+- Start, restart, and stop the dashboard independently of MCP sessions.
+- Stop local MCP sessions, inspect logs, list vaults, and open existing notes in Obsidian.
+- Configure vaults, services, and MCP clients through the setup wizard or command-line flags.
+- Connect or disconnect supported MCP clients with per-client write permission.
+- Check for releases and display update instructions.
+- Select a command from an interactive menu when running `memok` in a terminal.
+- Detect network mounts on macOS and Linux and use configurable polling for those vaults.
+- Notify macOS users when Ollama has not answered the startup probe for two minutes.
+- Configure Ollama embedding batch size, parallel requests, and request timeout.
+
+### Fixed
+
+- Use indexed note content for wikilinks in MCP connections and search results.
+- Match Obsidian Semantic MCP when reading notes with CRLF or invalid UTF-8.
+- Match Obsidian Semantic MCP by limiting literal search and recent changes to the primary vault.
+- Match the reference MCP output for indexed search and the list of indexed notes.
+- Match the reference YAML header for newly written notes that have no metadata.
+- Keep search results from distinct vaults when their displayed paths match. Resolve wikilinks only
+  when the target is unique.
+- Prevent Qdrant searches and indexing with a model that differs from the collection profile.
+- Continue indexing other vaults when one vault fails and report the failed vaults.
+- Continue after an individual note fails and report the failed path, including during safe
+  rebuilds.
