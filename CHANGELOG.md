@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.2 — 2026-12-12
+
+### Fixed
+
+- Update only changed files when MCP requests reindexing, and report when indexing is already
+  running.
+
 ## 0.1.1 — 2026-12-12
 
 ### Fixed
