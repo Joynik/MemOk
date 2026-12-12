@@ -143,21 +143,24 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
     if let Err(error) = State::save(path, "indexing", None) {
         eprintln!("memok: could not save index state: {error}");
     }
+    let mut owns_target = false;
     let result: io::Result<usize> = (|| {
         ensure_available(&config)?;
         let dimension = ollama::Ollama::new(&config.ollama).dimension()?;
+        owns_target = true;
+        let mut progress = index::Reindex::new(true);
         let (written, verified) = match backend {
             "qdrant" => {
                 let store = index::Qdrant::connect(&config.index)?;
                 let count = store
-                    .sync(&vaults, &config.ollama, true, dimension)?
+                    .sync(&vaults, &config.ollama, &mut progress, dimension)?
                     .complete()?;
                 (count, store.note_count()?)
             }
             "postgres" => {
                 let mut store = pg_index::Store::connect(&config.index)?;
                 let count = store
-                    .sync(&vaults, &config.ollama, true, dimension)?
+                    .sync(&vaults, &config.ollama, &mut progress, dimension)?
                     .complete()?;
                 (count, store.note_count()?)
             }
@@ -165,6 +168,19 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
         };
         if written != verified {
             return Err(io::Error::other("Migration index verification failed"));
+        }
+        let paths = index::current_paths(&vaults)?;
+        if paths.values().any(|paths| paths.is_empty()) {
+            let previous = index::inventory(&current)?;
+            if let Some(note) = previous
+                .iter()
+                .find(|note| paths.get(&note.vault).is_some_and(|paths| paths.is_empty()))
+            {
+                return Err(io::Error::other(format!(
+                    "Previously indexed vault {} appears empty. Check its mount before rebuilding.",
+                    note.vault
+                )));
+            }
         }
         if fs::read_to_string(path)? != original {
             return Err(io::Error::other(
@@ -180,6 +196,24 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
         file.persist(path).map_err(io::Error::other)?;
         Ok(verified)
     })();
+    let result = result.map_err(|error| {
+        if owns_target {
+            let cleanup = match backend {
+                "qdrant" => {
+                    index::Qdrant::connect(&config.index).and_then(|store| store.drop_collection())
+                }
+                "postgres" => pg_index::Store::connect(&config.index)
+                    .and_then(|mut store| store.drop_schema()),
+                _ => unreachable!("validated backend"),
+            };
+            if let Err(cleanup) = cleanup {
+                return io::Error::other(format!(
+                    "{error}; could not remove temporary index {target}: {cleanup}"
+                ));
+            }
+        }
+        error
+    });
     let status = match &result {
         Ok(count) => State::save(path, "ready", Some(format!("{count} notes activated"))),
         Err(error) => State::save(path, "failed", Some(error.to_string())),

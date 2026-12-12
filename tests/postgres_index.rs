@@ -114,6 +114,7 @@ fn postgres_indexes_searches_and_deletes() {
 
     let temporarily_unavailable = home.path().join("offline");
     fs::rename(&root, &temporarily_unavailable).unwrap();
+    fs::create_dir(&root).unwrap();
     fs::write(
         other.join("new.md"),
         "This note was indexed during the outage",
@@ -137,6 +138,7 @@ fn postgres_indexes_searches_and_deletes() {
     assert!(report.contains("partial_error"), "{report}");
     assert!(report.contains(root.to_str().unwrap()), "{report}");
 
+    fs::remove_dir(&root).unwrap();
     fs::rename(temporarily_unavailable, &root).unwrap();
     assert!(run(home.path(), "reindex", None).contains("Indexed 5 notes"));
     let report = run(home.path(), "status", None);
@@ -305,6 +307,36 @@ fn migration_preserves_previous_index_until_verified() {
     assert!(search().contains("plants.md"));
     fs::write(&path, &original).unwrap();
 
+    let namespace_count: i64 = postgres
+        .query_one(
+            "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'memok_%'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        namespace_count, 0,
+        "failed migration left a temporary schema"
+    );
+
+    let fallback = home.path().join("disconnected-vault");
+    fs::rename(&root, &fallback).unwrap();
+    fs::create_dir(&root).unwrap();
+    let protected = Command::new(env!("CARGO_BIN_EXE_memok"))
+        .env("HOME", home.path())
+        .arg("reindex")
+        .output()
+        .unwrap();
+    assert!(!protected.status.success());
+    assert!(search().contains("plants.md"));
+    let protected_migration = migrate(&["--backend", "postgres", "--yes"]);
+    assert!(!protected_migration.status.success());
+    assert!(String::from_utf8_lossy(&protected_migration.stderr).contains("appears empty"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert!(search().contains("plants.md"));
+    fs::remove_dir(&root).unwrap();
+    fs::rename(&fallback, &root).unwrap();
+
     let applied = migrate(&[
         "--backend",
         "postgres",
@@ -352,6 +384,33 @@ fn migration_preserves_previous_index_until_verified() {
         .get(0);
     assert!(previous_exists);
     assert!(search().contains("plants.md"));
+
+    let qdrant_collections = || -> Value {
+        ureq::get(format!("{qdrant}/collections"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json::<Value>()
+            .unwrap()["result"]["collections"]
+            .clone()
+    };
+    let before = qdrant_collections();
+    let postgres_config = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        postgres_config.replace(
+            &format!("vaults = [{root:?}]"),
+            &format!("vaults = [{missing:?}, {root:?}]"),
+        ),
+    )
+    .unwrap();
+    assert!(!migrate(&["--backend", "qdrant", "--yes"]).status.success());
+    assert_eq!(
+        qdrant_collections(),
+        before,
+        "failed migration left a temporary collection"
+    );
+    fs::write(&path, postgres_config).unwrap();
 
     let applied = migrate(&["--backend", "qdrant", "--yes"]);
     assert!(

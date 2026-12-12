@@ -93,7 +93,12 @@ dashboard to replace a collection created before MemOk recorded its search profi
 | Show release downloads and update instructions | `memok update` |
 
 The dashboard lets you search, start indexing, run a safe rebuild, and prune stale index entries. It
-exposes aggregate search metrics at `/metrics`.
+exposes aggregate search metrics at `/metrics`. The dashboard refreshes its shared inventory
+snapshot at most once per minute.
+
+Automatic indexing preserves existing entries when a previously indexed vault appears empty. Check
+that its disk is mounted before using **Prune** to remove entries after intentionally deleting the
+last note.
 
 Use `memok open --vault /path/to/vault --dry-run "Notes/My Note.md"` to print the Obsidian URI for
 an existing note. Remove `--dry-run` to request a tab in Obsidian.

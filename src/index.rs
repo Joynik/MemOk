@@ -82,6 +82,7 @@ struct Payload {
     indexed_at: String,
     kind: String,
     text: Option<String>,
+    graph: Option<GraphNote>,
 }
 
 #[derive(Deserialize)]
@@ -120,10 +121,27 @@ impl Qdrant {
     }
 
     fn request(&self, method: &str, suffix: &str, body: Value) -> io::Result<Value> {
+        self.request_with_limit(method, suffix, body, 10 * 1024 * 1024)
+    }
+
+    fn request_with_limit(
+        &self,
+        method: &str,
+        suffix: &str,
+        body: Value,
+        limit: u64,
+    ) -> io::Result<Value> {
         let url = format!("{}{suffix}", self.collection);
         let result = match method {
             "GET" => {
                 let mut request = self.http.get(&url);
+                if let Some(key) = &self.api_key {
+                    request = request.header("api-key", key);
+                }
+                request.call()
+            }
+            "DELETE" => {
+                let mut request = self.http.delete(&url);
                 if let Some(key) = &self.api_key {
                     request = request.header("api-key", key);
                 }
@@ -151,10 +169,23 @@ impl Qdrant {
             )),
             Err(error) => Err(io::Error::other(error)),
             Ok(mut response) => {
-                let envelope: Value = response.body_mut().read_json().map_err(io::Error::other)?;
+                let bytes = response
+                    .body_mut()
+                    .with_config()
+                    .limit(limit)
+                    .read_to_vec()
+                    .map_err(|error| {
+                        if matches!(error, ureq::Error::BodyExceedsLimit(_)) {
+                            io::Error::new(io::ErrorKind::FileTooLarge, error)
+                        } else {
+                            io::Error::other(error)
+                        }
+                    })?;
+                let mut envelope: Value =
+                    serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 envelope
-                    .get("result")
-                    .cloned()
+                    .as_object_mut()
+                    .and_then(|value| value.remove("result"))
                     .ok_or_else(|| io::Error::other("Missing Qdrant result"))
             }
         }
@@ -217,43 +248,84 @@ impl Qdrant {
         }))
     }
 
-    fn scroll(&self, mut body: Value) -> io::Result<Vec<Point>> {
+    fn scroll(&self, body: Value) -> io::Result<Vec<Point>> {
         let mut points = Vec::new();
-        let mut offset = None;
+        self.scroll_each(body, |point| points.push(point))?;
+        Ok(points)
+    }
+
+    fn scroll_each(&self, mut body: Value, mut visit: impl FnMut(Point)) -> io::Result<()> {
+        let mut limit = body["limit"].as_u64().expect("scroll limit");
         loop {
-            if let Some(offset) = offset.take() {
-                body["offset"] = offset;
+            let budget = if limit == 1 { 64 } else { 10 } * 1024 * 1024;
+            let result = self.request_with_limit("POST", "/points/scroll", body.clone(), budget);
+            if matches!(&result, Err(error) if error.kind() == io::ErrorKind::FileTooLarge)
+                && limit > 1
+            {
+                limit /= 2;
+                body["limit"] = json!(limit);
+                continue;
             }
-            let page: Page =
-                serde_json::from_value(self.request("POST", "/points/scroll", body.clone())?)
-                    .map_err(io::Error::other)?;
-            points.extend(page.points);
-            offset = page.next_page_offset;
-            if offset.is_none() {
-                return Ok(points);
+            let page: Page = serde_json::from_value(result?).map_err(io::Error::other)?;
+            page.points.into_iter().for_each(&mut visit);
+            if let Some(offset) = page.next_page_offset {
+                body["offset"] = offset;
+            } else {
+                return Ok(());
             }
         }
     }
 
+    fn fetch_note(&self, id: &str) -> io::Result<Option<Value>> {
+        let mut result = self.request_with_limit("POST", "/points", json!({
+            "ids":[id], "with_payload":["path","vault","hash","model","text"], "with_vector":false
+        }), 64 * 1024 * 1024)?;
+        let notes = result
+            .as_array_mut()
+            .ok_or_else(|| io::Error::other("Missing Qdrant notes"))?;
+        Ok(notes.first_mut().map(|note| note["payload"].take()))
+    }
+
     fn graph_notes(&self) -> io::Result<GraphNotes> {
-        let points = match self.scroll(json!({
-            "limit": 256, "with_vector": false,
-            "with_payload": ["path", "vault", "hash", "model", "indexed_at", "kind", "text"],
-            "filter": {"must": [{"key": "kind", "match": {"value": "note"}}]}
-        })) {
-            Ok(points) => points,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(error) => return Err(error),
-        };
-        Ok(points
-            .into_iter()
-            .filter_map(|point| {
-                let payload = point.payload;
-                payload
-                    .text
-                    .map(|text| ((payload.vault, payload.path), text))
-            })
-            .collect())
+        let mut notes = GraphNotes::new();
+        let result = (|| {
+            self.scroll_each(
+                json!({
+                    "limit":256, "with_vector":false,
+                    "with_payload":["path","vault","hash","model","indexed_at","kind","graph"],
+                    "filter":{"must":[{"key":"kind","match":{"value":"note"}}],
+                        "must_not":[{"is_empty":{"key":"graph"}}]}
+                }),
+                |point| {
+                    let payload = point.payload;
+                    if let Some(graph) = payload.graph {
+                        notes.insert((payload.vault, payload.path), graph);
+                    }
+                },
+            )?;
+            self.scroll_each(
+                json!({
+                    "limit":32, "with_vector":false,
+                    "with_payload":["path","vault","hash","model","indexed_at","kind","text"],
+                    "filter":{"must":[{"key":"kind","match":{"value":"note"}},
+                        {"is_empty":{"key":"graph"}}]}
+                }),
+                |point| {
+                    let payload = point.payload;
+                    if let Some(text) = payload.text {
+                        notes.insert(
+                            (payload.vault, payload.path),
+                            GraphNote::from(text.as_str()),
+                        );
+                    }
+                },
+            )
+        })();
+        match result {
+            Ok(()) => Ok(notes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(GraphNotes::new()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn exists(&self) -> io::Result<bool> {
@@ -264,8 +336,20 @@ impl Qdrant {
         }
     }
 
+    pub fn drop_collection(&self) -> io::Result<()> {
+        match self.request("DELETE", "", Value::Null) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn inventory(&self) -> io::Result<Vec<IndexedNote>> {
-        let points = match self.points() {
+        let points = match self.scroll(json!({
+            "limit": 256, "with_vector": false,
+            "with_payload": ["path", "vault", "hash", "model", "indexed_at", "kind"],
+            "filter": {"must": [{"key": "kind", "match": {"value": "note"}}]}
+        })) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
             points => points?,
         };
@@ -316,7 +400,7 @@ impl Qdrant {
         &self,
         vaults: &Vaults,
         ollama: &ollama::Settings,
-        force: bool,
+        progress: &mut Reindex,
         dimension: usize,
     ) -> io::Result<SyncReport> {
         let client = ollama::Ollama::new(ollama);
@@ -331,14 +415,16 @@ impl Qdrant {
         }
         Ok(sync_vaults(vaults, |root, vault, changed| {
             let mut existing_notes = old.remove(vault).unwrap_or_default();
-            sync_notes(vaults, root, |path, text| {
+            let previously_indexed = !existing_notes.is_empty();
+            let mut completed = progress.completed(vault);
+            sync_notes(vaults, root, previously_indexed, |path, text| {
                 let existing = existing_notes.remove(path).unwrap_or_default();
                 let mut hash = String::with_capacity(64);
                 for byte in Sha256::digest(text.as_bytes()) {
                     use std::fmt::Write;
                     write!(&mut hash, "{byte:02x}").expect("writing to a string cannot fail");
                 }
-                if !force
+                if completed.as_ref().is_none_or(|paths| paths.contains(path))
                     && existing.iter().any(|point| point.payload.kind == "note")
                     && existing.iter().all(|point| {
                         point.payload.hash == hash && point.payload.model == ollama.model
@@ -375,6 +461,7 @@ impl Qdrant {
                     json!({"points":[{
                         "id":note_id,"vector":{"dense":points[0]["vector"]["dense"]},
                         "payload":{"kind":"note","vault":vault,"path":path,"text":text,
+                            "graph":GraphNote::from(text),
                             "hash":hash,"model":ollama.model,"indexed_at":indexed_at}
                     }]}),
                 )?;
@@ -386,6 +473,9 @@ impl Qdrant {
                     .map(|old| old.id)
                     .collect();
                 self.delete(stale)?;
+                if let Some(paths) = completed.as_deref_mut() {
+                    paths.insert(path.to_owned());
+                }
                 *changed += 1;
                 Ok(())
             })?;
@@ -417,7 +507,9 @@ impl Qdrant {
         let filter = json!({"must":[{"key":"kind","match":{"value":"passage"}},
             {"key":"vault","match":{"any":roots}},{"key":"model","match":{"value":settings.model}}]});
         let depth = (limit * 8).max(40);
-        let mut body = json!({"limit":depth,"with_payload":true});
+        let mut body = json!({
+            "limit":depth, "with_payload":["vault","path","hash","model","passage"]
+        });
         if *mode == "keyword" {
             body["query"] = bm25(query);
             body["using"] = json!("bm25");
@@ -441,72 +533,71 @@ impl Qdrant {
                 body["query"] = json!({"fusion":"rrf"});
             }
         }
-        let hits = match self.request("POST", "/points/query", body) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(vec![]);
-            }
-            hits => hits?,
-        };
-        let hits = hits["points"]
-            .as_array()
-            .ok_or_else(|| io::Error::other("Missing Qdrant search hits"))?;
-        let ids: Vec<_> = hits
-            .iter()
-            .map(|hit| point_id(&(&hit["payload"]["vault"], &hit["payload"]["path"])))
-            .collect::<io::Result<_>>()?;
-        if ids.is_empty() {
-            return Ok(vec![]);
-        }
-        let ids: BTreeSet<_> = ids.into_iter().collect();
-        let notes = self.request(
-            "POST",
-            "/points",
-            json!({"ids":ids,"with_payload":true,"with_vector":false}),
-        )?;
-        let notes: BTreeMap<_, _> = notes
-            .as_array()
-            .ok_or_else(|| io::Error::other("Missing Qdrant notes"))?
-            .iter()
-            .filter_map(|note| Some((note["id"].as_str()?, &note["payload"])))
-            .collect();
-
         let mut found = Vec::new();
-        for hit in hits {
-            let payload = &hit["payload"];
-            let id = point_id(&(&payload["vault"], &payload["path"]))?;
-            let Some(note) = notes.get(id.as_str()) else {
-                continue;
-            };
-            if note["hash"] != payload["hash"] || note["model"] != payload["model"] {
-                continue;
+        let mut seen = BTreeSet::new();
+        let mut offset = 0;
+        loop {
+            if offset != 0 {
+                body["offset"] = json!(offset);
+                if let Some(prefetch) = body["prefetch"].as_array_mut() {
+                    for query in prefetch {
+                        query["limit"] = json!((offset + depth) * 2);
+                    }
+                }
             }
-            let Some(path) = note["path"].as_str() else {
-                continue;
+            let hits = match self.request("POST", "/points/query", body.clone()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                hits => hits?,
             };
-            let Some(vault) = note["vault"].as_str() else {
-                continue;
-            };
-            let Some(text) = note["text"].as_str() else {
-                continue;
-            };
-            let score = hit["score"].as_f64().unwrap_or_default();
-            let score = if *mode == "keyword" {
-                score / (1. + score)
-            } else {
-                score
-            };
-            if score < search.minimum {
-                continue;
+            let hits = hits["points"]
+                .as_array()
+                .ok_or_else(|| io::Error::other("Missing Qdrant search hits"))?;
+            for hit in hits {
+                let payload = &hit["payload"];
+                let score = hit["score"].as_f64().unwrap_or_default();
+                let score = if *mode == "keyword" {
+                    score / (1. + score)
+                } else {
+                    score
+                };
+                if score < search.minimum {
+                    continue;
+                }
+                let id = point_id(&(&payload["vault"], &payload["path"]))?;
+                if seen.contains(&id) {
+                    continue;
+                }
+                let Some(note) = self.fetch_note(&id)? else {
+                    continue;
+                };
+                if note["hash"] != payload["hash"] || note["model"] != payload["model"] {
+                    continue;
+                }
+                let (Some(path), Some(vault), Some(text)) = (
+                    note["path"].as_str(),
+                    note["vault"].as_str(),
+                    note["text"].as_str(),
+                ) else {
+                    continue;
+                };
+                let passage = payload["passage"].as_u64().unwrap_or_default() as usize;
+                if let Some(preview) = search.preview(text, passage) {
+                    seen.insert(id);
+                    found.push(Hit {
+                        vault: vault.into(),
+                        path: path.into(),
+                        preview,
+                        score,
+                    });
+                    if found.len() == *limit {
+                        return Ok(found);
+                    }
+                }
             }
-            let passage = payload["passage"].as_u64().unwrap_or_default() as usize;
-            if let Some(preview) = search.preview(text, passage) {
-                found.push(Hit {
-                    vault: vault.into(),
-                    path: path.into(),
-                    preview,
-                    score,
-                });
+            if hits.len() < depth {
+                break;
             }
+            offset += hits.len();
         }
         Ok(found)
     }
@@ -560,21 +651,49 @@ impl SyncReport {
     }
 }
 
+pub struct Reindex(Option<BTreeMap<String, BTreeSet<String>>>);
+
+impl Reindex {
+    pub fn new(force: bool) -> Self {
+        Self(force.then(BTreeMap::new))
+    }
+
+    pub fn completed(&mut self, vault: &str) -> Option<&mut BTreeSet<String>> {
+        self.0
+            .as_mut()
+            .map(|vaults| vaults.entry(vault.to_owned()).or_default())
+    }
+}
+
 pub fn sync_notes(
     vaults: &Vaults,
     root: &std::path::Path,
+    previously_indexed: bool,
     mut sync: impl FnMut(&str, &str) -> io::Result<()>,
 ) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let identity = || std::fs::metadata(root).map(|metadata| (metadata.dev(), metadata.ino()));
+    let before = identity()?;
     let mut failures = Vec::new();
+    let mut saw_note = false;
     for note in vaults.index_notes(root)? {
         match note {
             Ok((path, body)) => {
+                saw_note = true;
                 if let Err(error) = sync(&path, &body) {
                     failures.push(format!("{path}: {error}"));
                 }
             }
             Err(error) => failures.push(error.to_string()),
         }
+    }
+    if identity()? != before {
+        return Err(io::Error::other("Vault changed during scanning"));
+    }
+    if failures.is_empty() && previously_indexed && !saw_note {
+        return Err(io::Error::other(
+            "Previously indexed vault appears empty. Check its mount before pruning.",
+        ));
     }
     if failures.is_empty() {
         Ok(())
@@ -612,7 +731,7 @@ pub fn sync(
     path: &std::path::Path,
     force: bool,
 ) -> io::Result<usize> {
-    sync_with_probe(config, vaults, path, force, |settings| {
+    sync_with_probe(config, vaults, path, &mut Reindex::new(force), |settings| {
         ollama::Ollama::new(settings).dimension()
     })
 }
@@ -621,7 +740,7 @@ pub fn sync_with_probe(
     config: &Config,
     vaults: &Vaults,
     path: &std::path::Path,
-    force: bool,
+    progress: &mut Reindex,
     probe: impl FnOnce(&ollama::Settings) -> io::Result<usize>,
 ) -> io::Result<usize> {
     let _lock = lock(path)?;
@@ -634,9 +753,9 @@ pub fn sync_with_probe(
     }
     let result = probe(&config.ollama).and_then(|dimension| match config.index.backend.as_str() {
         "qdrant" => Qdrant::connect(&config.index)
-            .and_then(|store| store.sync(vaults, &config.ollama, force, dimension)),
+            .and_then(|store| store.sync(vaults, &config.ollama, progress, dimension)),
         "postgres" => crate::pg_index::Store::connect(&config.index)
-            .and_then(|mut store| store.sync(vaults, &config.ollama, force, dimension)),
+            .and_then(|mut store| store.sync(vaults, &config.ollama, progress, dimension)),
         _ => Err(io::Error::other("Unknown index backend")),
     });
     let state = match &result {
@@ -700,15 +819,13 @@ impl<'a> Search<'a> {
         let roots: Vec<_> = vaults
             .roots()
             .iter()
-            .filter(|root| {
-                vault_filter.is_empty()
-                    || root.to_str() == Some(vault_filter)
-                    || root.file_name().and_then(|name| name.to_str()) == Some(vault_filter)
-            })
             .filter_map(|root| {
-                root.canonicalize()
-                    .ok()
-                    .map(|root| root.to_string_lossy().into_owned())
+                let canonical = root.canonicalize().ok()?;
+                (vault_filter.is_empty()
+                    || root.to_str() == Some(vault_filter)
+                    || canonical.to_str() == Some(vault_filter)
+                    || root.file_name().and_then(|name| name.to_str()) == Some(vault_filter))
+                .then(|| canonical.to_string_lossy().into_owned())
             })
             .collect();
         let mode = match mode {
@@ -772,7 +889,7 @@ impl<'a> Search<'a> {
         if self.expand {
             let mut neighbors = Vec::new();
             for (note, via) in expand_links(notes, &sources, 1, multiple_vaults) {
-                let preview: String = notes[note].chars().take(300).collect();
+                let preview: String = notes[note].preview.clone();
                 neighbors.push(format!(
                     "**{}** _(linked via {})_\n\n{}\n",
                     note.1,
@@ -792,7 +909,35 @@ impl<'a> Search<'a> {
 }
 
 type NoteKey = (String, String);
-pub(crate) type GraphNotes = BTreeMap<NoteKey, String>;
+pub(crate) type GraphNotes = BTreeMap<NoteKey, GraphNote>;
+
+#[derive(Deserialize, serde::Serialize)]
+pub(crate) struct GraphNote {
+    preview: String,
+    targets: BTreeSet<String>,
+}
+
+impl From<&str> for GraphNote {
+    fn from(text: &str) -> Self {
+        let targets = text
+            .split("[[")
+            .skip(1)
+            .filter_map(|text| text.split_once("]]"))
+            .map(|(link, _)| {
+                let target = link.split(['|', '#']).next().unwrap_or_default().trim();
+                target
+                    .strip_suffix(".md")
+                    .unwrap_or(target)
+                    .replace('\\', "/")
+                    .to_lowercase()
+            })
+            .collect();
+        Self {
+            preview: text.chars().take(300).collect(),
+            targets,
+        }
+    }
+}
 
 fn graph_notes(config: &Config, vaults: &Vaults) -> io::Result<GraphNotes> {
     let mut notes = match config.index.backend.as_str() {
@@ -840,19 +985,9 @@ fn expand_links<'a>(
             .insert(key);
     }
     let mut edges = BTreeMap::<&NoteKey, BTreeSet<&NoteKey>>::new();
-    for (key, text) in notes {
-        for link in text
-            .split("[[")
-            .skip(1)
-            .filter_map(|text| text.split_once("]]"))
-        {
-            let target = link.0.split(['|', '#']).next().unwrap_or_default().trim();
-            let target = target
-                .strip_suffix(".md")
-                .unwrap_or(target)
-                .replace('\\', "/")
-                .to_lowercase();
-            if let Some(choices) = names.get(&target)
+    for (key, note) in notes {
+        for target in &note.targets {
+            if let Some(choices) = names.get(target)
                 && choices.len() == 1
                 && let Some(&other) = choices.first()
             {
@@ -910,7 +1045,7 @@ pub fn connections(config: Option<&Config>, vaults: &Vaults, args: &Value) -> io
         links.len()
     )];
     for (note, via) in links {
-        let excerpt: String = notes[note].chars().take(200).collect();
+        let excerpt: String = notes[note].preview.chars().take(200).collect();
         let preview = excerpt.trim().split('\n').next().unwrap_or_default();
         lines.push(format!("- **{}** _(via {})_ — {preview}", note.1, via.1));
     }
@@ -1115,6 +1250,28 @@ mod tests {
     use super::{Hit, Vaults, ollama, passages, rerank, sync_notes};
 
     #[test]
+    fn absolute_vault_filter_selects_only_one_of_two_same_named_vaults() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first/Notes");
+        let second = root.path().join("second/Notes");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let vaults: Vaults = toml::from_str(&format!("vaults = [{first:?}, {second:?}]")).unwrap();
+        let selected = second.canonicalize().unwrap();
+        let args = serde_json::json!({"query":"test","vault":selected});
+        let search = super::Search::parse(&vaults, &args).unwrap();
+        assert_eq!(search.roots, [selected.to_string_lossy()]);
+    }
+
+    #[test]
+    fn empty_fallback_directory_cannot_authorize_automatic_pruning() {
+        let root = tempfile::tempdir().unwrap();
+        let vaults: Vaults = toml::from_str("").unwrap();
+        assert!(sync_notes(&vaults, root.path(), true, |_, _| unreachable!()).is_err());
+        assert!(sync_notes(&vaults, root.path(), false, |_, _| unreachable!()).is_ok());
+    }
+
+    #[test]
     fn failed_note_does_not_stop_indexing_other_notes_in_the_same_vault() {
         let root = tempfile::tempdir().unwrap();
         for note in ["a.md", "b.md", "c.md"] {
@@ -1122,7 +1279,7 @@ mod tests {
         }
         let vaults: Vaults = toml::from_str(&format!("vaults = [{:?}]", root.path())).unwrap();
         let mut indexed = Vec::new();
-        let error = sync_notes(&vaults, root.path(), |path, body| {
+        let error = sync_notes(&vaults, root.path(), false, |path, body| {
             if path == "b.md" {
                 return Err(std::io::Error::other("test embedding error"));
             }
@@ -1145,8 +1302,8 @@ mod tests {
                 "[[related]] [[folder/related|alias]]".into(),
             ),
             (bridge.clone(), "[[last]]".into()),
-            (neighbor.clone(), String::new()),
-            (("/first".into(), "first/related.md".into()), String::new()),
+            (neighbor.clone(), "".into()),
+            (("/first".into(), "first/related.md".into()), "".into()),
         ]);
         assert_eq!(
             super::expand_links(&notes, std::slice::from_ref(&source), 2, true),

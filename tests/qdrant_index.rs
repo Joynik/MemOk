@@ -7,14 +7,14 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
 #[test]
-fn reindex_and_search_across_all_modes_then_remove_deleted_notes() {
+fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -35,12 +35,16 @@ fn reindex_and_search_across_all_modes_then_remove_deleted_notes() {
 
     let offline = Arc::new(AtomicBool::new(false));
     let server_offline = Arc::clone(&offline);
+    let note_writes = Arc::new(AtomicUsize::new(0));
+    let server_note_writes = Arc::clone(&note_writes);
     let server = thread::spawn(move || {
         let mut initialized = false;
         let mut points = BTreeMap::<String, Value>::new();
         let mut saw_write = false;
         let mut saw_delete = false;
         let mut query_count = 0;
+        let mut paged = false;
+        let mut extra_note = None;
         let mut embed_count = 0;
         let deadline = Instant::now() + Duration::from_secs(30);
         while !saw_delete {
@@ -63,6 +67,13 @@ fn reindex_and_search_across_all_modes_then_remove_deleted_notes() {
             let (status, result) = match (method.as_str(), path.as_str()) {
                 ("POST", "/api/embed") if server_offline.load(Ordering::Acquire) => {
                     (503, json!({}))
+                }
+                ("POST", "/api/embed")
+                    if body["input"].as_array().unwrap().iter().any(|input| {
+                        input.as_str().unwrap().contains("unembeddable-test-note")
+                    }) =>
+                {
+                    (400, json!({}))
                 }
                 ("POST", "/api/embed") => {
                     embed_count += 1;
@@ -105,6 +116,7 @@ fn reindex_and_search_across_all_modes_then_remove_deleted_notes() {
                         assert_eq!(second.chars().count(), 300);
                         assert!(first.ends_with(&second[..600]));
                     } else {
+                        server_note_writes.fetch_add(1, Ordering::Release);
                         assert_eq!(batch.len(), 1);
                         assert_eq!(
                             batch[0]["payload"]["text"]
@@ -122,6 +134,23 @@ fn reindex_and_search_across_all_modes_then_remove_deleted_notes() {
                     }
                     saw_write = true;
                     (200, json!({"result":{"status":"completed"}}))
+                }
+                ("POST", "/collections/memok/points/query") if body["offset"] == 40 => {
+                    assert_eq!(query_count, 1);
+                    paged = true;
+                    let mut payload = points
+                        .values()
+                        .find(|p| p["payload"]["kind"] == "passage")
+                        .unwrap()["payload"]
+                        .clone();
+                    payload["path"] = json!("second.md");
+                    let mut note = payload.clone();
+                    note["text"] = json!("second result");
+                    extra_note = Some(note);
+                    (
+                        200,
+                        json!({"result":{"points":[{"score":0.7,"payload":payload}]}}),
+                    )
                 }
                 ("POST", "/collections/memok/points/query") => {
                     match query_count {
@@ -147,15 +176,24 @@ fn reindex_and_search_across_all_modes_then_remove_deleted_notes() {
                         .filter(|point| point["payload"]["kind"] == "passage")
                         .map(|point| json!({"score":0.8,"payload":point["payload"]}))
                         .collect();
-                    (200, json!({"result":{"points":hits}}))
+                    if query_count == 1 {
+                        (200, json!({"result":{"points":vec![hits[0].clone(); 40]}}))
+                    } else {
+                        (200, json!({"result":{"points":hits}}))
+                    }
                 }
                 ("POST", "/collections/memok/points") => {
                     let ids = body["ids"].as_array().unwrap();
                     assert_eq!(ids.len(), 1, "both passages should fetch the same note");
-                    (200, json!({"result":[points[ids[0].as_str().unwrap()]]}))
+                    if let Some(note) = extra_note.take() {
+                        (200, json!({"result":[{"payload":note}]}))
+                    } else {
+                        (200, json!({"result":[points[ids[0].as_str().unwrap()]]}))
+                    }
                 }
                 ("POST", "/collections/memok/points/delete?wait=true") => {
                     assert_eq!(query_count, 3);
+                    assert!(paged);
                     assert!(saw_write);
                     for id in body["points"].as_array().unwrap() {
                         assert!(points.remove(id.as_str().unwrap()).is_some());
@@ -210,6 +248,7 @@ fn reindex_and_search_across_all_modes_then_remove_deleted_notes() {
         assert!(response["result"].get("isError").is_none(), "{response}");
         let report = response["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(report.matches("**test.md**").count(), 1);
+        assert_eq!(report.contains("**second.md**"), mode == "keyword");
         assert_eq!(
             report.matches('界').count(),
             if mode == "keyword" { 600 } else { 1300 }
@@ -281,13 +320,70 @@ fn reindex_and_search_across_all_modes_then_remove_deleted_notes() {
     let ready = wait_for_state(&state, |report| {
         report["status"] == "ready" && report["detail"] == "0 notes updated"
     });
+    let before = note_writes.load(Ordering::Acquire);
+    fs::write(vault.join("broken.md"), "unembeddable-test-note").unwrap();
+    writeln!(
+        worker.stdin.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "name":"reindex_vault","arguments":{}
+        }})
+    )
+    .unwrap();
+    let failed = wait_for_state(&state, |report| {
+        report["status"] == "failed"
+            && report["detail"] == "1 notes updated"
+            && report["updated_at"] != ready["updated_at"]
+    });
+    let retried = wait_for_state(&state, |report| {
+        report["status"] == "failed" && report["updated_at"] != failed["updated_at"]
+    });
+    assert_eq!(retried["detail"], "0 notes updated");
+    assert_eq!(note_writes.load(Ordering::Acquire), before + 1);
+    fs::remove_file(vault.join("broken.md")).unwrap();
+    let ready = wait_for_state(&state, |report| report["status"] == "ready");
+
     fs::remove_file(vault.join("test.md")).unwrap();
     wait_for_state(&state, |report| {
-        report["status"] == "ready" && report["updated_at"] != ready["updated_at"]
+        report["status"] == "failed"
+            && report["updated_at"] != ready["updated_at"]
+            && report["failures"][vault.to_str().unwrap()]
+                .as_str()
+                .is_some_and(|error| error.contains("vault appears empty"))
     });
-    server.join().unwrap();
     drop(worker.stdin.take());
     assert!(worker.wait().unwrap().success());
+
+    let mut dashboard = Command::new(env!("CARGO_BIN_EXE_memok"))
+        .env("HOME", home.path())
+        .args(["dashboard", "serve", "0"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(dashboard.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let base = line.trim().strip_prefix("Dashboard running at ").unwrap();
+    let result = (|| -> Result<Value, Box<dyn std::error::Error>> {
+        let html = ureq::get(base).call()?.body_mut().read_to_string()?;
+        let token = html
+            .split_once("name=\"memok-token\" content=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        Ok(ureq::post(format!("{base}/api/prune"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_empty()?
+            .body_mut()
+            .read_json()?)
+    })();
+    let _ = dashboard.kill();
+    dashboard.wait().unwrap();
+    assert_eq!(result.unwrap()["deleted"], 1);
+    server.join().unwrap();
 }
 
 fn wait_for_state(path: &std::path::Path, check: impl Fn(&Value) -> bool) -> Value {

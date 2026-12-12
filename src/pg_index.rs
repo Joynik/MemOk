@@ -1,5 +1,7 @@
 use crate::{
-    index::{Hit, IndexedNote, Search, Settings, SyncReport, passages, sync_notes, sync_vaults},
+    index::{
+        Hit, IndexedNote, Reindex, Search, Settings, SyncReport, passages, sync_notes, sync_vaults,
+    },
     ollama,
     vault::Vaults,
 };
@@ -120,7 +122,7 @@ impl Store {
         &mut self,
         vaults: &Vaults,
         settings: &ollama::Settings,
-        force: bool,
+        progress: &mut Reindex,
         dimension: usize,
     ) -> io::Result<SyncReport> {
         let locked: bool = self
@@ -134,7 +136,7 @@ impl Store {
                 "PostgreSQL index already running",
             ));
         }
-        let result = self.sync_locked(vaults, settings, force, dimension);
+        let result = self.sync_locked(vaults, settings, progress, dimension);
         let unlock = self
             .client
             .execute("SELECT pg_advisory_unlock($1)", &[&INDEX_LOCK])
@@ -146,7 +148,7 @@ impl Store {
         &mut self,
         vaults: &Vaults,
         settings: &ollama::Settings,
-        force: bool,
+        progress: &mut Reindex,
         dimension: usize,
     ) -> io::Result<SyncReport> {
         let ollama = ollama::Ollama::new(settings);
@@ -166,12 +168,14 @@ impl Store {
                 .into_iter()
                 .map(|row| (row.get(0), row.get(1)))
                 .collect();
-            sync_notes(vaults, root, |path, body| {
+            let previously_indexed = !existing.is_empty();
+            let mut completed = progress.completed(vault);
+            sync_notes(vaults, root, previously_indexed, |path, body| {
                 let hash = Sha256::digest(body.as_bytes());
                 let unchanged = existing
                     .remove(path)
                     .is_some_and(|previous| previous == hash.as_slice());
-                if unchanged && !force {
+                if unchanged && completed.as_ref().is_none_or(|paths| paths.contains(path)) {
                     return Ok(());
                 }
                 let parts = passages(body);
@@ -224,6 +228,9 @@ impl Store {
                     .map_err(db)?;
                 }
                 tx.commit().map_err(db)?;
+                if let Some(paths) = completed.as_deref_mut() {
+                    paths.insert(path.to_owned());
+                }
                 *changed += 1;
                 Ok(())
             })?;
@@ -241,6 +248,15 @@ impl Store {
             }
             Ok(())
         }))
+    }
+
+    pub fn drop_schema(&mut self) -> io::Result<()> {
+        self.client
+            .batch_execute(&schema_sql(
+                &self.schema,
+                "DROP SCHEMA IF EXISTS {schema} CASCADE",
+            ))
+            .map_err(db)
     }
 
     pub fn exists(&mut self) -> io::Result<bool> {
@@ -311,11 +327,15 @@ impl Store {
 
     pub fn graph_notes(&mut self) -> io::Result<crate::index::GraphNotes> {
         let sql = schema_sql(&self.schema, "SELECT vault, path, body FROM {schema}.notes");
-        match self.client.query(&sql, &[]) {
-            Ok(rows) => Ok(rows
-                .into_iter()
-                .map(|row| ((row.get(0), row.get(1)), row.get(2)))
-                .collect()),
+        use postgres::fallible_iterator::FallibleIterator;
+        match self.client.query_raw(&sql, std::iter::empty::<&str>()) {
+            Ok(rows) => rows
+                .map(|row| {
+                    let text: &str = row.get(2);
+                    Ok(((row.get(0), row.get(1)), text.into()))
+                })
+                .collect()
+                .map_err(db),
             Err(error) if missing_relation(&error) => Ok(BTreeMap::new()),
             Err(error) => Err(db(error)),
         }

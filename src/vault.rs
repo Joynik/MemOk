@@ -236,16 +236,13 @@ impl Vaults {
                 {
                     directory.create_dir_all(parent)?;
                 }
-                directory
-                    .open_with(
-                        &path,
-                        OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .append(append)
-                            .truncate(!append),
-                    )?
-                    .write_all(content.as_bytes())?;
+                if append {
+                    directory
+                        .open_with(&path, OpenOptions::new().create(true).append(true))?
+                        .write_all(content.as_bytes())?;
+                } else {
+                    replace_file(&directory, &path, |file| file.write_all(content.as_bytes()))?;
+                }
                 Ok(if append {
                     format!("Appended to {filepath}")
                 } else {
@@ -357,6 +354,56 @@ impl Vaults {
     }
 }
 
+fn replace_file(
+    directory: &Dir,
+    path: &Path,
+    write: impl FnOnce(&mut cap_std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let path = match directory.canonicalize(path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path.into(),
+        Err(error) => return Err(error),
+    };
+    let parent = directory.open_dir(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("Expected a file name"))?;
+    let metadata = match parent.symlink_metadata(name) {
+        Ok(metadata) if metadata.is_file() => {
+            parent.open_with(name, OpenOptions::new().write(true))?;
+            Some(metadata)
+        }
+        Ok(_) => return Err(io::Error::other("Expected a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let temporary = format!(".memok-{}.tmp", uuid::Uuid::new_v4());
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(if metadata.is_some() { 0o600 } else { 0o666 });
+    }
+    let mut file = parent.open_with(&temporary, &options)?;
+    let result = (|| {
+        write(&mut file)?;
+        if let Some(metadata) = metadata {
+            file.set_permissions(metadata.permissions())?;
+        }
+        file.sync_all()?;
+        parent.rename(&temporary, &parent, name)
+    })();
+    if result.is_err() {
+        let _ = parent.remove_file(&temporary);
+    }
+    result
+}
+
 fn decode_note(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
@@ -438,4 +485,26 @@ fn frontmatter(content: &str) -> io::Result<String> {
             .collect();
     }
     Ok(format!("---\n{yaml}---\n\n{body}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_replacement_preserves_original_and_removes_temporary_file() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        let path = Path::new("note.md");
+        directory.write(path, b"original").unwrap();
+        let error = replace_file(&directory, path, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("write failed"))
+        });
+        assert!(error.is_err());
+        assert_eq!(directory.read(path).unwrap(), b"original");
+        assert_eq!(directory.entries().unwrap().count(), 1);
+        replace_file(&directory, path, |file| file.write_all(b"replacement")).unwrap();
+        assert_eq!(directory.read(path).unwrap(), b"replacement");
+    }
 }

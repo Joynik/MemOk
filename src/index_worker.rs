@@ -94,7 +94,7 @@ impl Worker {
             .spawn(move || {
                 let mut retry = Duration::from_secs(2);
                 let mut wait = rescan;
-                let mut retry_force = false;
+                let mut progress = None;
                 #[cfg(target_os = "macos")]
                 let mut notice = automatic.then_some(None);
                 loop {
@@ -118,9 +118,17 @@ impl Worker {
                     } else if pending.recv().is_err() {
                         break;
                     }
-                    let full = force_in_worker.swap(false, Ordering::AcqRel) || retry_force;
-                    let result =
-                        index::sync_with_probe(&config, &vaults, &path, full, |settings| {
+                    if force_in_worker.swap(false, Ordering::AcqRel) {
+                        progress = Some(index::Reindex::new(true));
+                    }
+                    let full = progress.is_some();
+                    let mut incremental = index::Reindex::new(false);
+                    let result = index::sync_with_probe(
+                        &config,
+                        &vaults,
+                        &path,
+                        progress.as_mut().unwrap_or(&mut incremental),
+                        |settings| {
                             #[cfg(target_os = "macos")]
                             if let Some(cancel) = &mut notice
                                 && cancel.is_none()
@@ -134,7 +142,8 @@ impl Worker {
                                 notice = None;
                             }
                             result
-                        });
+                        },
+                    );
                     match result {
                         Ok(count) => {
                             if count != 0 || full {
@@ -147,7 +156,7 @@ impl Worker {
                             }
                             wait = rescan;
                             retry = Duration::from_secs(2);
-                            retry_force = false;
+                            progress = None;
                         }
                         Err(error) => {
                             if error.kind() != io::ErrorKind::WouldBlock {
@@ -160,7 +169,9 @@ impl Worker {
                             }
                             wait = retry;
                             retry = (retry * 2).min(RESCAN);
-                            retry_force = automatic && full;
+                            if !automatic {
+                                progress = None;
+                            }
                         }
                     }
                 }
