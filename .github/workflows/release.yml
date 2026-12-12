@@ -43,7 +43,16 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "$RUST_TARGET"
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy --target "$RUST_TARGET"
+
+      - name: Check formatting and lint
+        run: |
+          cargo +"$RUST_VERSION" fmt --all -- --check
+          cargo +"$RUST_VERSION" clippy --locked --all-targets -- -D warnings
+          cargo +"$RUST_VERSION" install --locked rumdl --version 0.4.2
+          rumdl check .
+          rumdl fmt . --check
+          node --experimental-vm-modules --test tests/dashboard_ui.test.cjs
 
       - name: Test and package the binary
         shell: bash
