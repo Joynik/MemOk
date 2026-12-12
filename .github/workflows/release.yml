@@ -61,10 +61,10 @@ jobs:
             exit 1
           fi
           mkdir -p dist/package
-          cp "$binary" README.md dist/package/
+          cp "$binary" README.md LICENSE dist/package/
           cp src/dashboard_ui/LICENSE dist/package/LICENSE-dashboard
           tar -czf "dist/memok-$RELEASE_TAG-$RUST_TARGET.tar.gz" -C dist/package \
-            memok README.md LICENSE-dashboard
+            memok README.md LICENSE LICENSE-dashboard
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -78,6 +78,7 @@ jobs:
             desc "Search Obsidian vaults from MCP clients"
             homepage "https://github.com/Joynik/MemOk"
             version "$VERSION"
+            license "Apache-2.0"
 
             livecheck do
               url :stable
