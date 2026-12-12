@@ -38,6 +38,7 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
     let note_writes = Arc::new(AtomicUsize::new(0));
     let server_note_writes = Arc::clone(&note_writes);
     let server = thread::spawn(move || {
+        let mut switched_calls = 0;
         let mut initialized = false;
         let mut points = BTreeMap::<String, Value>::new();
         let mut saw_write = false;
@@ -64,6 +65,13 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let (method, path, body) = request(&mut stream);
+            let path = if path.starts_with("/collections/switched") {
+                switched_calls += 1;
+                assert_eq!(query_count, 3);
+                path.replace("/collections/switched", "/collections/memok")
+            } else {
+                path
+            };
             let (status, result) = match (method.as_str(), path.as_str()) {
                 ("POST", "/api/embed") if server_offline.load(Ordering::Acquire) => {
                     (503, json!({}))
@@ -102,10 +110,24 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
                     initialized = true;
                     (200, json!({"result":true}))
                 }
-                ("POST", "/collections/memok/points/scroll") => (
-                    200,
-                    json!({"result":{"points":points.values().collect::<Vec<_>>(),"next_page_offset":null}}),
-                ),
+                ("POST", "/collections/memok/points/scroll") => {
+                    let markers = body["filter"]["should"].is_array();
+                    if !saw_write {
+                        assert!(markers);
+                    }
+                    let selected: Vec<_> = points
+                        .values()
+                        .filter(|p| {
+                            !markers
+                                || p["payload"]["kind"] == "note"
+                                || p["payload"]["passage"] == 0
+                        })
+                        .collect();
+                    (
+                        200,
+                        json!({"result":{"points":selected,"next_page_offset":null}}),
+                    )
+                }
                 ("PUT", "/collections/memok/points?wait=true") => {
                     let batch = body["points"].as_array().unwrap();
                     if batch[0]["payload"]["kind"] == "passage" {
@@ -178,27 +200,58 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
                         .collect();
                     if query_count == 1 {
                         (200, json!({"result":{"points":vec![hits[0].clone(); 40]}}))
+                    } else if query_count == 2 {
+                        let mut second = hits[0].clone();
+                        second["payload"]["path"] = json!("third.md");
+                        second["payload"]["passage"] = json!(0);
+                        let mut note = second["payload"].clone();
+                        note["text"] = json!("third result");
+                        extra_note = Some(note);
+                        (200, json!({"result":{"points":[hits[0],second,hits[1]]}}))
                     } else {
-                        (200, json!({"result":{"points":hits}}))
+                        let mut page = vec![hits[0].clone(); 40];
+                        page[39]["score"] = json!(0.1);
+                        (200, json!({"result":{"points":page}}))
                     }
                 }
                 ("POST", "/collections/memok/points") => {
                     let ids = body["ids"].as_array().unwrap();
-                    assert_eq!(ids.len(), 1, "both passages should fetch the same note");
-                    if let Some(note) = extra_note.take() {
-                        (200, json!({"result":[{"payload":note}]}))
+                    if query_count == 2 {
+                        assert_eq!(ids.len(), 2, "fetch both distinct notes in one request");
+                        let original = points
+                            .values()
+                            .find(|p| p["payload"]["kind"] == "note")
+                            .unwrap();
+                        let note = extra_note.take().unwrap();
+                        (200, json!({"result":[{"payload":note},original]}))
                     } else {
-                        (200, json!({"result":[points[ids[0].as_str().unwrap()]]}))
+                        assert_eq!(ids.len(), 1, "both passages should fetch the same note");
+                        if let Some(note) = extra_note.take() {
+                            (200, json!({"result":[{"payload":note}]}))
+                        } else {
+                            (200, json!({"result":[points[ids[0].as_str().unwrap()]]}))
+                        }
                     }
                 }
                 ("POST", "/collections/memok/points/delete?wait=true") => {
                     assert_eq!(query_count, 3);
+                    assert!(
+                        switched_calls >= 3,
+                        "MCP inventory and worker must switch collections"
+                    );
                     assert!(paged);
                     assert!(saw_write);
-                    for id in body["points"].as_array().unwrap() {
-                        assert!(points.remove(id.as_str().unwrap()).is_some());
+                    if let Some(conditions) = body["filter"]["must_not"][0]["must"].as_array() {
+                        assert_eq!(body["filter"]["must"][2]["match"]["value"], "passage");
+                        let hash = &conditions[0]["match"]["value"];
+                        points.retain(|_, point| point["payload"]["hash"] == *hash);
+                        assert_eq!(points.len(), 3);
+                    } else {
+                        for id in body["points"].as_array().unwrap() {
+                            assert!(points.remove(id.as_str().unwrap()).is_some());
+                        }
+                        saw_delete = points.is_empty();
                     }
-                    saw_delete = points.is_empty();
                     (200, json!({"result":{"status":"completed"}}))
                 }
                 _ => panic!("Unexpected request {method} {path}"),
@@ -236,7 +289,7 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
             input,
             "{}",
             json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-                "name":"search_vault","arguments":{"query":"sample","mode":mode,"vault":"vault"}
+                "name":"search_vault","arguments":{"query":"sample","mode":mode,"vault":"vault","min_similarity":0.2}
             }})
         )
         .unwrap();
@@ -247,12 +300,38 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
         assert!(response["result"].get("isError").is_none(), "{response}");
         let report = response["result"]["content"][0]["text"].as_str().unwrap();
         assert_eq!(report.matches("**test.md**").count(), 1);
+        assert_eq!(report.contains("**third.md**"), mode == "semantic");
         assert_eq!(report.contains("**second.md**"), mode == "keyword");
         assert_eq!(
             report.matches('界').count(),
             if mode == "keyword" { 600 } else { 1300 }
         );
     }
+    let settings = config.join("config.toml");
+    let original = fs::read_to_string(&settings).unwrap();
+    let switched = original.replace(
+        "qdrant_collection = \"memok\"",
+        "qdrant_collection = \"switched\"",
+    );
+    assert_ne!(original, switched);
+    let other = home.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(
+        &settings,
+        switched.replace(vault.to_str().unwrap(), other.to_str().unwrap()),
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":99,"method":"tools/call",
+        "params":{"name":"list_indexed_notes","arguments":{}}})
+    )
+    .unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert!(line.contains("No notes indexed yet"), "{line}");
+    fs::write(&settings, switched).unwrap();
     let state = config.join("index-state.json");
     let initial = wait_for_state(&state, |report| report["status"] == "ready");
     let mut reindex_request = |id| {
@@ -290,6 +369,7 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
     });
     assert_eq!(note_writes.load(Ordering::Acquire), 1);
 
+    fs::write(&settings, original).unwrap();
     drop(input);
     assert!(mcp.wait().unwrap().success());
     let settings = config.join("config.toml");

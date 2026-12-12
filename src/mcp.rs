@@ -81,13 +81,21 @@ pub fn serve(vaults: Arc<Vaults>, allow_write: bool, path: &std::path::Path) -> 
                     ))
                 } else {
                     match (name, &config) {
-                        ("search_vault", Some(config)) => {
-                            index::search(config, &vaults, &params["arguments"], path)
+                        (
+                            "search_vault" | "get_note_connections" | "list_indexed_notes",
+                            Some(_),
+                        ) => index::load(path).and_then(|(current, roots)| match name {
+                            "search_vault" => {
+                                index::search(&current, &roots, &params["arguments"], path)
+                            }
+                            "get_note_connections" => {
+                                index::connections(Some(&current), &roots, &params["arguments"])
+                            }
+                            _ => index::list(&current, &roots),
+                        }),
+                        ("get_note_connections", None) => {
+                            index::connections(None, &vaults, &params["arguments"])
                         }
-                        ("get_note_connections", config) => {
-                            index::connections(config.as_deref(), &vaults, &params["arguments"])
-                        }
-                        ("list_indexed_notes", Some(config)) => index::list(config),
                         ("reindex_vault", Some(_)) => match &worker {
                             Some(worker) => worker.reindex(&vaults),
                             None => Ok("No vault configured. Set vaults in config.toml.".into()),

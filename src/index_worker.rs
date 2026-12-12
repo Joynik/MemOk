@@ -122,7 +122,7 @@ impl Worker {
                     let reservation = requests.lock().expect("index request mutex").take();
                     let lock = reservation.map_or_else(|| index::lock(&path), Ok);
                     let result = lock.and_then(|_lock| {
-                        index::sync_locked(&config, &vaults, &path, false, |settings| {
+                        index::sync_locked(&path, false, |settings| {
                             #[cfg(target_os = "macos")]
                             if let Some(cancel) = &mut notice
                                 && cancel.is_none()

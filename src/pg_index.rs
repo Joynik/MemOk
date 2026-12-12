@@ -12,6 +12,8 @@ use std::{
 };
 
 const INDEX_LOCK: i64 = 0x4d454d4f4b;
+const HAS_GRAPH: &str = "SELECT EXISTS (SELECT FROM information_schema.columns
+    WHERE table_schema=$1 AND table_name='notes' AND column_name='graph')";
 const SCHEMA: &str = "
     CREATE EXTENSION IF NOT EXISTS vector;
     CREATE SCHEMA IF NOT EXISTS {schema};
@@ -26,10 +28,12 @@ const SCHEMA: &str = "
         path text NOT NULL,
         body text NOT NULL,
         hash bytea NOT NULL,
+        graph text,
         lexemes tsvector NOT NULL,
         indexed_at timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY (vault, path)
     );
+
     CREATE TABLE IF NOT EXISTS {schema}.passages (
         vault text NOT NULL,
         path text NOT NULL,
@@ -83,6 +87,17 @@ impl Store {
         let mut tx = self.client.transaction().map_err(db)?;
         tx.batch_execute(&schema_sql(&self.schema, SCHEMA))
             .map_err(db)?;
+        if !tx
+            .query_one(HAS_GRAPH, &[&self.schema])
+            .map_err(db)?
+            .get::<_, bool>(0)
+        {
+            tx.batch_execute(&schema_sql(
+                &self.schema,
+                "ALTER TABLE {schema}.notes ADD COLUMN IF NOT EXISTS graph text",
+            ))
+            .map_err(db)?;
+        }
         tx.execute(
             &schema_sql(&self.schema, "INSERT INTO {schema}.profile(model,dimension,language) VALUES ($1,$2,$3::text::regconfig)
                     ON CONFLICT (singleton) DO NOTHING"),
@@ -153,26 +168,41 @@ impl Store {
         let dimension = i32::try_from(dimension).map_err(io::Error::other)?;
         self.initialize(&settings.model, dimension)?;
         Ok(sync_vaults(vaults, |root, vault, changed| {
-            let mut existing: BTreeMap<String, Vec<u8>> = self
+            let mut existing: BTreeMap<String, (Vec<u8>, bool)> = self
                 .client
                 .query(
                     &schema_sql(
                         &self.schema,
-                        "SELECT path, hash FROM {schema}.notes WHERE vault = $1",
+                        "SELECT path, hash, graph IS NULL FROM {schema}.notes WHERE vault = $1",
                     ),
                     &[&vault],
                 )
                 .map_err(db)?
                 .into_iter()
-                .map(|row| (row.get(0), row.get(1)))
+                .map(|row| (row.get(0), (row.get(1), row.get(2))))
                 .collect();
             let previously_indexed = !existing.is_empty();
             sync_notes(vaults, root, previously_indexed, |path, body| {
                 let hash = Sha256::digest(body.as_bytes());
-                let unchanged = existing
-                    .remove(path)
-                    .is_some_and(|previous| previous == hash.as_slice());
-                if unchanged && !force {
+                let graph = || {
+                    serde_json::to_string(&crate::index::GraphNote::from(body))
+                        .map_err(io::Error::other)
+                };
+                if let Some((previous, missing_graph)) = existing.remove(path)
+                    && previous == hash.as_slice()
+                    && !force
+                {
+                    if missing_graph {
+                        self.client
+                            .execute(
+                                &schema_sql(
+                                    &self.schema,
+                                    "UPDATE {schema}.notes SET graph=$3 WHERE vault=$1 AND path=$2",
+                                ),
+                                &[&vault, &path, &graph()?],
+                            )
+                            .map_err(db)?;
+                    }
                     return Ok(());
                 }
                 let parts = passages(body);
@@ -189,13 +219,13 @@ impl Store {
                 tx.execute(
                     &schema_sql(
                         &self.schema,
-                        "INSERT INTO {schema}.notes(vault,path,body,hash,lexemes)
-                    VALUES ($1,$2,$3,$4,setweight(to_tsvector($5::text::regconfig,$3),'A') ||
+                        "INSERT INTO {schema}.notes(vault,path,body,hash,graph,lexemes)
+                    VALUES ($1,$2,$3,$4,$6,setweight(to_tsvector($5::text::regconfig,$3),'A') ||
                         setweight(to_tsvector('simple',$3),'B'))
                     ON CONFLICT (vault,path) DO UPDATE SET body = excluded.body,
-                        hash = excluded.hash, lexemes = excluded.lexemes, indexed_at = now()",
+                        hash = excluded.hash, graph = excluded.graph, lexemes = excluded.lexemes, indexed_at = now()",
                     ),
-                    &[&vault, &path, &body, &hash.as_slice(), &self.language],
+                    &[&vault, &path, &body, &hash.as_slice(), &self.language, &graph()?],
                 )
                 .map_err(db)?;
                 tx.execute(
@@ -320,16 +350,32 @@ impl Store {
     }
 
     pub fn graph_notes(&mut self) -> io::Result<crate::index::GraphNotes> {
-        let sql = schema_sql(&self.schema, "SELECT vault, path, body FROM {schema}.notes");
+        let has_graph: bool = self
+            .client
+            .query_one(HAS_GRAPH, &[&self.schema])
+            .map_err(db)?
+            .get(0);
+        let sql = schema_sql(
+            &self.schema,
+            if has_graph {
+                "SELECT vault,path,graph,CASE WHEN graph IS NULL THEN body END FROM {schema}.notes"
+            } else {
+                "SELECT vault,path,NULL::text,body FROM {schema}.notes"
+            },
+        );
         use postgres::fallible_iterator::FallibleIterator;
         match self.client.query_raw(&sql, std::iter::empty::<&str>()) {
-            Ok(rows) => rows
-                .map(|row| {
-                    let text: &str = row.get(2);
-                    Ok(((row.get(0), row.get(1)), text.into()))
-                })
-                .collect()
-                .map_err(db),
+            Ok(mut rows) => {
+                let mut notes = BTreeMap::new();
+                while let Some(row) = rows.next().map_err(db)? {
+                    let graph = match row.get::<_, Option<&str>>(2) {
+                        Some(data) => serde_json::from_str(data).map_err(io::Error::other)?,
+                        None => crate::index::GraphNote::from(row.get::<_, &str>(3)),
+                    };
+                    notes.insert((row.get(0), row.get(1)), graph);
+                }
+                Ok(notes)
+            }
             Err(error) if missing_relation(&error) => Ok(BTreeMap::new()),
             Err(error) => Err(db(error)),
         }

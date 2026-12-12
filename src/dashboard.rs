@@ -150,14 +150,6 @@ impl Dashboard {
         }
     }
 
-    fn load(&self) -> io::Result<(index::Config, Vaults)> {
-        let text = fs::read_to_string(&self.path)?;
-        Ok((
-            toml::from_str(&text).map_err(io::Error::other)?,
-            toml::from_str(&text).map_err(io::Error::other)?,
-        ))
-    }
-
     fn busy(&self) -> bool {
         self.pending.load(Ordering::Acquire)
             || index::lock(&self.path).is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
@@ -192,7 +184,7 @@ impl Dashboard {
             }
             _ => {}
         }
-        let (config, vaults) = match self.load() {
+        let (config, vaults) = match index::load(&self.path) {
             Ok(settings) => settings,
             Err(error) => return reply(500, json!({"error":error.to_string()})),
         };
@@ -231,7 +223,7 @@ impl Dashboard {
     }
 
     fn post(&self, path: &str) -> Reply {
-        let (config, vaults) = match self.load() {
+        let (config, vaults) = match index::load(&self.path) {
             Ok(settings) => settings,
             Err(error) => return reply(500, json!({"ok":false,"message":error.to_string()})),
         };
@@ -265,8 +257,14 @@ impl Dashboard {
                     Err(error) => reply(500, json!({"ok":false,"message":error.to_string()})),
                 }
             }
-            "/api/prune" => match index::prune(&config, &vaults, &self.path) {
-                Ok(deleted) => reply(200, json!({"ok":true,"deleted":deleted})),
+            "/api/prune" => match index::prune(&self.path) {
+                Ok(deleted) => {
+                    self.inventory
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .take();
+                    reply(200, json!({"ok":true,"deleted":deleted}))
+                }
                 Err(error) => operation_error(error),
             },
             "/api/reindex" | "/api/reindex/full" => {
@@ -285,7 +283,7 @@ impl Dashboard {
                         let result = if full {
                             migrate::rebuild(&path)
                         } else {
-                            index::sync(&config, &vaults, &path, false).map(|_| ())
+                            index::sync(&path, false).map(|_| ())
                         };
                         if let Err(error) = result {
                             eprintln!("memok: dashboard reindex failed: {error}");
@@ -376,7 +374,7 @@ impl Dashboard {
             stats["vault_file_count"] =
                 json!(paths.values().map(|paths| paths.len()).sum::<usize>());
         }
-        match index::inventory(config) {
+        match index::inventory(config, vaults) {
             Ok(mut notes) => {
                 stats["db_ok"] = json!(true);
                 notes.sort_by(|left, right| right.indexed_at.cmp(&left.indexed_at));

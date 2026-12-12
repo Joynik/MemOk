@@ -63,6 +63,20 @@ fn postgres_indexes_searches_and_deletes() {
         assert!(result.contains("**soil.md**"), "{mode}: {result}");
     }
 
+    let stored: String = postgres
+        .query_one("SELECT graph FROM memok.notes WHERE path='plants.md'", &[])
+        .unwrap()
+        .get(0);
+    assert!(stored.contains("soil"));
+    postgres
+        .batch_execute("ALTER TABLE memok.notes DROP COLUMN graph")
+        .unwrap();
+    let legacy = tool(
+        home.path(),
+        "get_note_connections",
+        json!({"filepath":"plants.md"}),
+    );
+    assert!(legacy.contains("soil.md"), "{legacy}");
     let before = tool(home.path(), "list_indexed_notes", json!({}));
     assert!(before.contains("2 notes indexed"), "{before}");
     fs::remove_file(root.join("plants.md")).unwrap();

@@ -170,7 +170,7 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
         }
         let paths = index::current_paths(&vaults)?;
         if paths.values().any(|paths| paths.is_empty()) {
-            let previous = index::inventory(&current)?;
+            let previous = index::inventory(&current, &vaults)?;
             if let Some(note) = previous
                 .iter()
                 .find(|note| paths.get(&note.vault).is_some_and(|paths| paths.is_empty()))

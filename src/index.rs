@@ -276,14 +276,27 @@ impl Qdrant {
         }
     }
 
-    fn fetch_note(&self, id: &str) -> io::Result<Option<Value>> {
-        let mut result = self.request_with_limit("POST", "/points", json!({
-            "ids":[id], "with_payload":["path","vault","hash","model","text"], "with_vector":false
-        }), 64 * 1024 * 1024)?;
-        let notes = result
+    fn fetch_notes(&self, ids: &[&str], notes: &mut BTreeMap<String, Value>) -> io::Result<()> {
+        let result = self.request_with_limit("POST", "/points", json!({
+            "ids":ids, "with_payload":["path","vault","hash","model","text"], "with_vector":false
+        }), 64 * 1024 * 1024);
+        let mut result = match result {
+            Err(error) if ids.len() > 1 && error.kind() == io::ErrorKind::FileTooLarge => {
+                let (left, right) = ids.split_at(ids.len() / 2);
+                self.fetch_notes(left, notes)?;
+                return self.fetch_notes(right, notes);
+            }
+            other => other?,
+        };
+        for note in result
             .as_array_mut()
-            .ok_or_else(|| io::Error::other("Missing Qdrant notes"))?;
-        Ok(notes.first_mut().map(|note| note["payload"].take()))
+            .ok_or_else(|| io::Error::other("Missing Qdrant notes"))?
+        {
+            let payload = note["payload"].take();
+            let id = point_id(&(&payload["vault"], &payload["path"]))?;
+            notes.insert(id, payload);
+        }
+        Ok(())
     }
 
     fn graph_notes(&self) -> io::Result<GraphNotes> {
@@ -405,30 +418,51 @@ impl Qdrant {
     ) -> io::Result<SyncReport> {
         let client = ollama::Ollama::new(ollama);
         self.ensure_collection(&ollama.model, dimension)?;
-        let mut old = BTreeMap::<_, BTreeMap<_, Vec<Point>>>::new();
-        for point in self.points()? {
-            old.entry(point.payload.vault.clone())
-                .or_default()
-                .entry(point.payload.path.clone())
-                .or_default()
-                .push(point);
+        // The first passage of each generation also tracks interrupted writes.
+        struct Revision {
+            hash: String,
+            model: String,
+            published: bool,
+            stale: bool,
         }
+        let mut old = BTreeMap::<_, BTreeMap<_, Revision>>::new();
+        self.scroll_each(
+            json!({
+                "limit":256, "with_vector":false,
+                "filter":{"should":[{"key":"kind","match":{"value":"note"}},
+                                    {"key":"passage","match":{"value":0}}]},
+                "with_payload":["path","vault","hash","model","indexed_at","kind"]
+            }),
+            |point| {
+                let payload = point.payload;
+                let revision = old
+                    .entry(payload.vault)
+                    .or_default()
+                    .entry(payload.path)
+                    .or_insert_with(|| Revision {
+                        hash: payload.hash.clone(),
+                        model: payload.model.clone(),
+                        published: false,
+                        stale: false,
+                    });
+                revision.published |= payload.kind == "note";
+                revision.stale |= revision.hash != payload.hash || revision.model != payload.model;
+            },
+        )?;
         Ok(sync_vaults(vaults, |root, vault, changed| {
             let mut existing_notes = old.remove(vault).unwrap_or_default();
             let previously_indexed = !existing_notes.is_empty();
             sync_notes(vaults, root, previously_indexed, |path, text| {
-                let existing = existing_notes.remove(path).unwrap_or_default();
+                let existing = existing_notes.remove(path);
                 let mut hash = String::with_capacity(64);
                 for byte in Sha256::digest(text.as_bytes()) {
                     use std::fmt::Write;
                     write!(&mut hash, "{byte:02x}").expect("writing to a string cannot fail");
                 }
-                if !force
-                    && existing.iter().any(|point| point.payload.kind == "note")
-                    && existing.iter().all(|point| {
-                        point.payload.hash == hash && point.payload.model == ollama.model
-                    })
-                {
+                let stale = existing.as_ref().is_some_and(|revision| {
+                    revision.stale || revision.hash != hash || revision.model != ollama.model
+                });
+                if !force && !stale && existing.is_some_and(|revision| revision.published) {
                     return Ok(());
                 }
                 let passages = passages(text);
@@ -464,23 +498,33 @@ impl Qdrant {
                             "hash":hash,"model":ollama.model,"indexed_at":indexed_at}
                     }]}),
                 )?;
-                let stale: Vec<_> = existing
-                    .into_iter()
-                    .filter(|old| {
-                        old.id != note_id && !points.iter().any(|new| new["id"] == old.id)
-                    })
-                    .map(|old| old.id)
-                    .collect();
-                self.delete(stale)?;
+                if stale {
+                    self.request(
+                        "POST",
+                        "/points/delete?wait=true",
+                        json!({"filter":{
+                            "must":[{"key":"vault","match":{"value":vault}},
+                                    {"key":"path","match":{"value":path}},
+                                    {"key":"kind","match":{"value":"passage"}}],
+                            "must_not":[{"must":[{"key":"hash","match":{"value":hash}},
+                                                {"key":"model","match":{"value":ollama.model}}]}]
+                        }}),
+                    )?;
+                }
                 *changed += 1;
                 Ok(())
             })?;
-            let deleted = existing_notes
-                .into_values()
-                .flatten()
-                .map(|point| point.id)
-                .collect();
-            self.delete(deleted)
+            for paths in existing_notes.into_keys().collect::<Vec<_>>().chunks(256) {
+                self.request(
+                    "POST",
+                    "/points/delete?wait=true",
+                    json!({"filter":{"must":[
+                        {"key":"vault","match":{"value":vault}},
+                        {"key":"path","match":{"any":paths}}
+                    ]}}),
+                )?;
+            }
+            Ok(())
         }))
     }
 
@@ -548,6 +592,8 @@ impl Qdrant {
             let hits = hits["points"]
                 .as_array()
                 .ok_or_else(|| io::Error::other("Missing Qdrant search hits"))?;
+            let mut candidates = Vec::new();
+            let mut below_minimum = false;
             for hit in hits {
                 let payload = &hit["payload"];
                 let score = hit["score"].as_f64().unwrap_or_default();
@@ -557,40 +603,58 @@ impl Qdrant {
                     score
                 };
                 if score < search.minimum {
-                    continue;
+                    below_minimum = true;
+                    break;
                 }
                 let id = point_id(&(&payload["vault"], &payload["path"]))?;
-                if seen.contains(&id) {
+                if !seen.contains(&id) {
+                    candidates.push((id, score, payload));
+                }
+            }
+            for batch in candidates.chunks(16) {
+                let ids: BTreeSet<_> = batch
+                    .iter()
+                    .map(|(id, _, _)| id.as_str())
+                    .filter(|id| !seen.contains(*id))
+                    .collect();
+                if ids.is_empty() {
                     continue;
                 }
-                let Some(note) = self.fetch_note(&id)? else {
-                    continue;
-                };
-                if note["hash"] != payload["hash"] || note["model"] != payload["model"] {
-                    continue;
-                }
-                let (Some(path), Some(vault), Some(text)) = (
-                    note["path"].as_str(),
-                    note["vault"].as_str(),
-                    note["text"].as_str(),
-                ) else {
-                    continue;
-                };
-                let passage = payload["passage"].as_u64().unwrap_or_default() as usize;
-                if let Some(preview) = search.preview(text, passage) {
-                    seen.insert(id);
-                    found.push(Hit {
-                        vault: vault.into(),
-                        path: path.into(),
-                        preview,
-                        score,
-                    });
-                    if found.len() == *limit {
-                        return Ok(found);
+                let mut notes = BTreeMap::new();
+                self.fetch_notes(&ids.into_iter().collect::<Vec<_>>(), &mut notes)?;
+                for (id, score, payload) in batch {
+                    let Some(note) = notes.get(id) else {
+                        continue;
+                    };
+                    if seen.contains(id) {
+                        continue;
+                    }
+                    if note["hash"] != payload["hash"] || note["model"] != payload["model"] {
+                        continue;
+                    }
+                    let (Some(path), Some(vault), Some(text)) = (
+                        note["path"].as_str(),
+                        note["vault"].as_str(),
+                        note["text"].as_str(),
+                    ) else {
+                        continue;
+                    };
+                    let passage = payload["passage"].as_u64().unwrap_or_default() as usize;
+                    if let Some(preview) = search.preview(text, passage) {
+                        seen.insert(id.clone());
+                        found.push(Hit {
+                            vault: vault.into(),
+                            path: path.into(),
+                            preview,
+                            score: *score,
+                        });
+                        if found.len() == *limit {
+                            return Ok(found);
+                        }
                     }
                 }
             }
-            if hits.len() < depth {
+            if below_minimum || hits.len() < depth {
                 break;
             }
             offset += hits.len();
@@ -707,25 +771,27 @@ pub fn sync_vaults(
     report
 }
 
-pub fn sync(
-    config: &Config,
-    vaults: &Vaults,
-    path: &std::path::Path,
-    force: bool,
-) -> io::Result<usize> {
+pub fn load(path: &std::path::Path) -> io::Result<(Config, Vaults)> {
+    let text = std::fs::read_to_string(path)?;
+    Ok((
+        toml::from_str(&text).map_err(io::Error::other)?,
+        toml::from_str(&text).map_err(io::Error::other)?,
+    ))
+}
+
+pub fn sync(path: &std::path::Path, force: bool) -> io::Result<usize> {
     let _lock = lock(path)?;
-    sync_locked(config, vaults, path, force, |settings| {
+    sync_locked(path, force, |settings| {
         ollama::Ollama::new(settings).dimension()
     })
 }
 
 pub(crate) fn sync_locked(
-    config: &Config,
-    vaults: &Vaults,
     path: &std::path::Path,
     force: bool,
     probe: impl FnOnce(&ollama::Settings) -> io::Result<usize>,
 ) -> io::Result<usize> {
+    let (config, vaults) = load(path)?;
     if vaults.roots().is_empty() {
         return Err(io::Error::other("Set vaults in config.toml"));
     }
@@ -735,9 +801,9 @@ pub(crate) fn sync_locked(
     }
     let result = probe(&config.ollama).and_then(|dimension| match config.index.backend.as_str() {
         "qdrant" => Qdrant::connect(&config.index)
-            .and_then(|store| store.sync(vaults, &config.ollama, force, dimension)),
+            .and_then(|store| store.sync(&vaults, &config.ollama, force, dimension)),
         "postgres" => crate::pg_index::Store::connect(&config.index)
-            .and_then(|mut store| store.sync(vaults, &config.ollama, force, dimension)),
+            .and_then(|mut store| store.sync(&vaults, &config.ollama, force, dimension)),
         _ => Err(io::Error::other("Unknown index backend")),
     });
     let state = match &result {
@@ -835,7 +901,16 @@ impl<'a> Search<'a> {
 
     pub fn preview(&self, text: &str, index: usize) -> Option<String> {
         if self.mode == "keyword" {
-            return Some(text.chars().take(600).collect());
+            let query = self.query.to_lowercase();
+            let find = |term| {
+                crate::vault::literal_matches(text, term, 1)
+                    .first()
+                    .copied()
+            };
+            let offset = find(&query)
+                .or_else(|| query.split_whitespace().find_map(find))
+                .map_or(0, |(start, _)| start.saturating_sub(100));
+            return Some(text.chars().skip(offset).take(600).collect());
         }
         let parts = passages(text);
         parts.get(index)?;
@@ -1147,9 +1222,10 @@ pub fn current_paths(vaults: &Vaults) -> io::Result<BTreeMap<String, BTreeSet<St
     Ok(paths)
 }
 
-pub fn prune(config: &Config, vaults: &Vaults, path: &std::path::Path) -> io::Result<usize> {
+pub fn prune(path: &std::path::Path) -> io::Result<usize> {
     let _lock = lock(path)?;
-    let paths = current_paths(vaults)?;
+    let (config, vaults) = load(path)?;
+    let paths = current_paths(&vaults)?;
     match config.index.backend.as_str() {
         "qdrant" => Qdrant::connect(&config.index)?.prune(&paths),
         "postgres" => crate::pg_index::Store::connect(&config.index)?.prune(&paths),
@@ -1157,16 +1233,23 @@ pub fn prune(config: &Config, vaults: &Vaults, path: &std::path::Path) -> io::Re
     }
 }
 
-pub fn inventory(config: &Config) -> io::Result<Vec<IndexedNote>> {
-    match config.index.backend.as_str() {
+pub fn inventory(config: &Config, vaults: &Vaults) -> io::Result<Vec<IndexedNote>> {
+    let roots: BTreeSet<_> = vaults
+        .roots()
+        .iter()
+        .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
+        .collect();
+    let mut notes = match config.index.backend.as_str() {
         "qdrant" => Qdrant::connect(&config.index)?.inventory(),
         "postgres" => crate::pg_index::Store::connect(&config.index)?.inventory(),
         _ => Err(io::Error::other("Unknown index backend")),
-    }
+    }?;
+    notes.retain(|note| roots.contains(std::path::Path::new(&note.vault)));
+    Ok(notes)
 }
 
-pub fn list(config: &Config) -> io::Result<String> {
-    let mut notes = inventory(config)?
+pub fn list(config: &Config, vaults: &Vaults) -> io::Result<String> {
+    let mut notes = inventory(config, vaults)?
         .into_iter()
         .map(|note| {
             let timestamp: jiff::Timestamp = note.indexed_at.parse().map_err(io::Error::other)?;
@@ -1230,6 +1313,15 @@ pub fn passages(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::{Hit, Vaults, ollama, passages, rerank, sync_notes};
+
+    #[test]
+    fn keyword_preview_includes_late_match() {
+        let vaults: Vaults = toml::from_str("vaults = []").unwrap();
+        let args = serde_json::json!({"query":"Привет", "mode":"keyword"});
+        let search = super::Search::parse(&vaults, &args).unwrap();
+        let text = format!("{}ПРИВЕТ", "界".repeat(1400));
+        assert!(search.preview(&text, 0).unwrap().ends_with("ПРИВЕТ"));
+    }
 
     #[test]
     fn absolute_vault_filter_selects_only_one_of_two_same_named_vaults() {

@@ -283,20 +283,11 @@ impl Vaults {
                     continue;
                 };
                 let text = decode_note(&bytes);
-                let mut lower = String::new();
-                let mut offsets = Vec::new();
-                for (index, letter) in text.chars().enumerate() {
-                    for folded in letter.to_lowercase() {
-                        offsets.extend(std::iter::repeat_n(index, folded.len_utf8()));
-                        lower.push(folded);
-                    }
-                }
-                let excerpts: Vec<_> = lower
-                    .match_indices(&needle)
-                    .take(3)
-                    .map(|(start, _)| {
-                        let first = offsets[start].saturating_sub(context);
-                        let end = offsets[start + needle.len() - 1].saturating_add(context + 1);
+                let excerpts: Vec<_> = literal_matches(&text, &needle, 3)
+                    .into_iter()
+                    .map(|(start, stop)| {
+                        let first = start.saturating_sub(context);
+                        let end = stop.saturating_add(context);
                         let excerpt: String = text.chars().skip(first).take(end - first).collect();
                         format!("  ...{}...", excerpt.trim())
                     })
@@ -352,6 +343,46 @@ impl Vaults {
         }
         Ok(lines.join("\n"))
     }
+}
+
+// Map only the requested matches back to original character positions.
+// A single character may expand into several lowercase characters.
+pub fn literal_matches(text: &str, needle: &str, limit: usize) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let lower: String = text.chars().flat_map(char::to_lowercase).collect();
+    let mut matches = lower.match_indices(needle).take(limit).peekable();
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    let mut start = 0;
+    for (position, letter) in text.chars().enumerate() {
+        if matches.peek().is_none() {
+            break;
+        }
+        let end = offset + letter.to_lowercase().map(char::len_utf8).sum::<usize>();
+        while let Some(&(index, _)) = matches.peek() {
+            if index >= end {
+                break;
+            }
+            if index >= offset {
+                start = position;
+            }
+            if index + needle.len() > end {
+                break;
+            }
+            ranges.push((start, position + 1));
+            matches.next();
+        }
+        offset = end;
+    }
+    ranges
+}
+
+#[test]
+fn folded_matches_keep_original_character_positions() {
+    assert_eq!(literal_matches("界İx İX", "i̇x", 3), [(1, 3), (4, 6)]);
+    assert_eq!(literal_matches("абАбаб", "аб", 2), [(0, 2), (2, 4)]);
 }
 
 fn replace_file(

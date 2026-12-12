@@ -179,10 +179,7 @@ fn run() -> io::Result<()> {
         }
         [command, rest @ ..] if command == "migrate" => migrate::run(&path, rest)?,
         [command] if command == "reindex" => {
-            let text = fs::read_to_string(&path)?;
-            let vaults = toml::from_str(&text).map_err(io::Error::other)?;
-            let config: index::Config = toml::from_str(&text).map_err(io::Error::other)?;
-            let count = index::sync(&config, &vaults, &path, true)?;
+            let count = index::sync(&path, true)?;
             println!("Indexed {count} notes");
         }
         [command] if command == "status" => {
@@ -206,7 +203,7 @@ fn run() -> io::Result<()> {
             }
             println!("{}", index_worker::State::report(&path)?);
             if let Ok(settings) = toml::from_str::<index::Config>(&text) {
-                match index::inventory(&settings) {
+                match index::inventory(&settings, &vaults) {
                     Ok(notes) => {
                         println!("{}: {} notes indexed", settings.index.backend, notes.len())
                     }
