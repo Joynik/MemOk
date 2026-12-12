@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.1.1 — 2026-12-12
+
+### Fixed
+
+- Preserve existing notes when a replacement write fails.
+- Keep indexed notes when a previously indexed vault unexpectedly appears empty.
+- Return distinct Qdrant search results when a long note has many matching passages.
+- Bound Qdrant responses for graphs and search, and reuse completed work after indexing errors.
+- Remove incomplete migration indexes and reduce repeated dashboard inventory scans.
+- Fix dashboard vault selection, index coverage, and language changes after an empty search.
+
 ## 0.1.0 — 2026-12-12
 
 ### Added
