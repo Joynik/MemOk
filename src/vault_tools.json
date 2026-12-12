@@ -1,0 +1,159 @@
+[
+  {
+    "name": "list_files",
+    "description": "List all files and directories in a vault directory. Defaults to vault root.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "dirpath": {
+          "type": "string",
+          "description": "Directory path relative to vault root (default: root)",
+          "default": ""
+        }
+      }
+    }
+  },
+  {
+    "name": "get_file",
+    "description": "Read the full content of a file in the vault.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "filepath": {
+          "type": "string",
+          "description": "File path relative to vault root"
+        }
+      },
+      "required": [
+        "filepath"
+      ]
+    }
+  },
+  {
+    "name": "get_files_batch",
+    "description": "Read the contents of multiple files at once.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "filepaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "List of file paths relative to vault root"
+        }
+      },
+      "required": [
+        "filepaths"
+      ]
+    }
+  },
+  {
+    "name": "append_content",
+    "description": "Append content to the end of a file. Creates the file if it doesn't exist.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "filepath": {
+          "type": "string",
+          "description": "File path relative to vault root"
+        },
+        "content": {
+          "type": "string",
+          "description": "Content to append"
+        }
+      },
+      "required": [
+        "filepath",
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "write_file",
+    "description": "Write or overwrite a file in the vault. Creates parent directories if needed. WARNING: overwrites existing content without confirmation — use append_content if you want to add to an existing file without replacing it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "filepath": {
+          "type": "string",
+          "description": "File path relative to vault root"
+        },
+        "content": {
+          "type": "string",
+          "description": "Full content to write"
+        }
+      },
+      "required": [
+        "filepath",
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "simple_search",
+    "description": "Text/keyword search across vault files. Use search_vault for semantic/meaning-based search, use this for exact text matching.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Text to search for (case-insensitive)"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Max results (default: 10)",
+          "default": 10
+        },
+        "context_length": {
+          "type": "integer",
+          "description": "Characters of context around each match (default: 100)",
+          "default": 100
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "get_note_connections",
+    "description": "Return all notes connected to a given note via wikilinks — both notes it links to (outgoing) and notes that link back to it (incoming). Useful for exploring your knowledge graph and finding related notes.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "filepath": {
+          "type": "string",
+          "description": "Vault-relative path to the note (e.g. 'notes/concepts/resilience.md')"
+        },
+        "hops": {
+          "type": "integer",
+          "description": "How many link-hops to traverse (default: 1, max: 2)",
+          "default": 1
+        }
+      },
+      "required": [
+        "filepath"
+      ]
+    }
+  },
+  {
+    "name": "recent_changes",
+    "description": "Get recently modified files in the vault.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "description": "Max files to return (default: 10)",
+          "default": 10
+        },
+        "days": {
+          "type": "integer",
+          "description": "Only files modified within this many days (default: 30)",
+          "default": 30
+        }
+      }
+    }
+  }
+]
