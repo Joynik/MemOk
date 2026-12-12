@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-12
+
+### Added
+
+- Remove stale index entries from the dashboard with confirmation.
+
+### Fixed
+
+- Use the active index after a rebuild and hide disconnected vaults from index listings.
+- Preserve directory exclusions during interactive setup.
+- Reduce Qdrant transfers, store compact PostgreSQL links and use less memory for text search.
+- Show matching text in keyword previews and keep dashboard results tied to the latest query.
+
 ## 0.1.2 — 2026-12-12
 
 ### Fixed
