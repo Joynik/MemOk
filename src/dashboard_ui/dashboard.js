@@ -1,13 +1,18 @@
+import { applyLanguage, captureStaticText, LANGUAGE_KEY, savedLanguage, t } from "./i18n.js";
+
 const DASHBOARD_TOKEN = document.querySelector('meta[name="memok-token"]').content;
 const THEME_KEY = 'memok-dashboard-theme';
 let dashboardInstance = null;
+let searchResult = null;
 const customSelects = new Map();
 
 function savedTheme() {
   try {
     const value = localStorage.getItem(THEME_KEY);
-    if (value === 'light' || value === 'dark') return value;
-  } catch (e) { /* Private browsing may block storage. */ }
+    if (value === 'light' || value === 'dark') {
+      return value;
+    }
+  } catch { /* Private browsing may block storage. */ }
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
 }
 
@@ -27,20 +32,23 @@ document.getElementById('language-select').addEventListener('change', event => {
   applyTheme(document.documentElement.dataset.theme);
   try {
     localStorage.setItem(LANGUAGE_KEY, event.target.value);
-  } catch (e) { /* Selection still works. */ }
-  const empty = document.querySelector('#search-results .empty-state');
-  if (empty) empty.textContent = data.error || t('No results found.');
+  } catch { /* Selection still works. */ }
+  if (searchResult) {
+    renderSearchResult(searchResult);
+  }
   syncCustomSelects();
   fetchStats();
 });
 document.getElementById('theme-toggle').addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   applyTheme(next);
-  try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* Theme still changes for this tab. */ }
+  try { localStorage.setItem(THEME_KEY, next); } catch { /* Theme still changes for this tab. */ }
 });
 
 function timeAgo(iso) {
-  if (!iso) return '—';
+  if (!iso) {
+    return '—';
+  }
   const diff = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
   const [value, unit] = diff < 60 ? [Math.floor(diff), 'second']
     : diff < 3600 ? [Math.floor(diff / 60), 'minute']
@@ -114,7 +122,7 @@ async function fetchStats() {
     document.getElementById('d-pgver').textContent = s.pg_version;
 
     const coverage = s.vault_file_count > 0
-      ? Math.round(s.indexed_count / s.vault_file_count * 100) : 0;
+      ? Math.round((s.matched_note_count ?? 0) / s.vault_file_count * 100) : 0;
     document.getElementById('d-indexed').textContent = coverage + '% ' + t('coverage');
     document.getElementById('d-vault').textContent = t('.md files in vault');
 
@@ -163,7 +171,9 @@ async function fetchStats() {
 async function checkDashboard() {
   try {
     const response = await fetch('/api/health', { cache: 'no-store', signal: AbortSignal.timeout(2000) });
-    if (!response.ok) throw new Error('Dashboard unavailable');
+    if (!response.ok) {
+      throw new Error('Dashboard unavailable');
+    }
     const health = await response.json();
     if (dashboardInstance && health.instance !== dashboardInstance) {
       location.reload();
@@ -171,14 +181,16 @@ async function checkDashboard() {
     }
     dashboardInstance = health.instance;
     document.getElementById('offline-banner').classList.add('hidden');
-  } catch (e) {
+  } catch {
     document.getElementById('offline-banner').classList.remove('hidden');
     document.getElementById('footer').textContent = t('Dashboard disconnected');
   }
 }
 
-function pollReindexDone(id) {
-  fetch('/api/reindex/status').then(r => r.json()).then(d => {
+async function pollReindexDone(id) {
+  try {
+    const response = await fetch('/api/reindex/status');
+    const d = await response.json();
     if (!d.busy) {
       const btn = document.getElementById(id);
       btn.disabled = false;
@@ -188,13 +200,15 @@ function pollReindexDone(id) {
     } else {
       setTimeout(() => pollReindexDone(id), 3000);
     }
-  }).catch(() => {
+  } catch {
     setTimeout(() => pollReindexDone(id), 5000);
-  });
+  }
 }
 
 async function triggerReindex(full) {
-  if (full && !confirm(t('Build a new index, then switch to it? The previous index will be archived.'))) return;
+  if (full && !confirm(t('Build a new index, then switch to it? The previous index will be archived.'))) {
+    return;
+  }
   const id = full ? 'btn-rebuild' : 'btn-reindex';
   const label = t(full ? 'Safe Rebuild' : 'Re-index');
   const btn = document.getElementById(id);
@@ -214,7 +228,7 @@ async function triggerReindex(full) {
       btn.textContent = t('Failed') + ': ' + (d.message || '');
       setTimeout(() => { btn.disabled = false; btn.textContent = label; }, 5000);
     }
-  } catch (e) {
+  } catch {
     btn.textContent = t('Error');
     setTimeout(() => { btn.disabled = false; btn.textContent = label; }, 5000);
   }
@@ -232,7 +246,7 @@ async function startOllama() {
     const d = await r.json();
     btn.textContent = t(d.ok ? 'Started' : 'Failed');
     setTimeout(fetchStats, 3000);
-  } catch (e) {
+  } catch {
     btn.textContent = t('Error');
   }
   setTimeout(() => { btn.disabled = false; btn.textContent = t('Start'); }, 5000);
@@ -240,15 +254,21 @@ async function startOllama() {
 
 async function testSearch() {
   const q = document.getElementById('search-query').value.trim();
-  if (!q) return;
+  if (!q) {
+    return;
+  }
   const limit = document.getElementById('search-limit').value;
   const minSim = document.getElementById('search-min-sim').value;
   const mode = document.getElementById('search-mode').value;
   const vault = document.getElementById('search-vault').value;
   let url = `/api/search?q=${encodeURIComponent(q)}&limit=${limit}&min_similarity=${minSim}&mode=${mode}`;
-  if (vault) url += `&vault=${encodeURIComponent(vault)}`;
+  if (vault) {url += `&vault=${encodeURIComponent(vault)}`;}
   const res = await fetch(url);
-  const data = await res.json();
+  searchResult = await res.json();
+  renderSearchResult(searchResult);
+}
+
+function renderSearchResult(data) {
   const div = document.getElementById('search-results');
   div.replaceChildren();
   if (!data.results || data.results.length === 0) {
@@ -276,17 +296,19 @@ async function fetchVaults() {
   try {
     const r = await fetch('/api/vaults');
     const d = await r.json();
-    if (!d.vaults || d.vaults.length <= 1) return;
+    if (!d.vaults || d.vaults.length <= 1) {
+      return;
+    }
     const sel = document.getElementById('search-vault');
     d.vaults.forEach(v => {
       const opt = document.createElement('option');
-      opt.value = v.name;
-      opt.textContent = v.name;
+      opt.value = v.path;
+      opt.textContent = d.vaults.filter(other => other.name === v.name).length > 1 ? v.path : v.name;
       sel.appendChild(opt);
     });
     document.getElementById('vault-label').classList.remove('hidden');
     syncCustomSelects();
-  } catch (e) { /* single-vault — keep hidden */ }
+  } catch { /* single-vault — keep hidden */ }
 }
 
 function closeCustomSelects() {
@@ -319,16 +341,22 @@ function syncCustomSelects() {
       });
       item.addEventListener('keydown', event => {
         const items = Array.from(menu.querySelectorAll('.select-option'));
-        let next = index;
-        if (event.key === 'ArrowDown') next = (index + 1) % items.length;
-        else if (event.key === 'ArrowUp') next = (index - 1 + items.length) % items.length;
-        else if (event.key === 'Home') next = 0;
-        else if (event.key === 'End') next = items.length - 1;
-        else if (event.key === 'Escape') {
+        let next;
+        if (event.key === 'ArrowDown') {
+          next = (index + 1) % items.length;
+        } else if (event.key === 'ArrowUp') {
+          next = (index - 1 + items.length) % items.length;
+        } else if (event.key === 'Home') {
+          next = 0;
+        } else if (event.key === 'End') {
+          next = items.length - 1;
+        } else if (event.key === 'Escape') {
           closeCustomSelects();
           trigger.focus();
           return;
-        } else return;
+        } else {
+          return;
+        }
         event.preventDefault();
         items[next].focus();
       });
@@ -371,13 +399,17 @@ function initCustomSelect(select, label) {
     }
   });
   trigger.addEventListener('keydown', event => {
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      return;
+    }
     event.preventDefault();
     closeCustomSelects();
     menu.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
     const items = menu.querySelectorAll('.select-option');
-    if (!items.length) return;
+    if (!items.length) {
+      return;
+    }
     const selected = Math.max(0, select.selectedIndex);
     const index = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
       : event.key === 'ArrowUp' ? Math.max(0, selected - 1) : Math.min(items.length - 1, selected + 1);
@@ -391,10 +423,14 @@ initCustomSelect(document.getElementById('search-mode'), 'Mode');
 initCustomSelect(document.getElementById('search-vault'), 'Vault');
 syncCustomSelects();
 document.addEventListener('pointerdown', event => {
-  if (!event.target.closest('.custom-select')) closeCustomSelects();
+  if (!event.target.closest('.custom-select')) {
+    closeCustomSelects();
+  }
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') closeCustomSelects();
+  if (event.key === 'Escape') {
+    closeCustomSelects();
+  }
 });
 
 fetchStats();
@@ -405,8 +441,11 @@ function syncNavigation() {
   document.querySelectorAll('.nav-link').forEach(link => {
     const selected = link.getAttribute('href') === current;
     link.classList.toggle('active', selected);
-    if (selected) link.setAttribute('aria-current', 'location');
-    else link.removeAttribute('aria-current');
+    if (selected) {
+      link.setAttribute('aria-current', 'location');
+    } else {
+      link.removeAttribute('aria-current');
+    }
   });
 }
 window.addEventListener('hashchange', syncNavigation);
@@ -414,7 +453,9 @@ syncNavigation();
 document.getElementById('live-refresh').addEventListener('change', fetchStats);
 setInterval(checkDashboard, 5000);
 setInterval(() => {
-  if (document.getElementById('live-refresh').checked) fetchStats();
+  if (document.getElementById('live-refresh').checked) {
+    fetchStats();
+  }
 }, 30000);
 
 document.getElementById('btn-ollama').addEventListener('click', startOllama);

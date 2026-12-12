@@ -49,6 +49,24 @@ fn dashboard_validates_host_origin_and_mutation_token() {
         .unwrap();
     assert_eq!(token.len(), 32);
     assert!(html.contains("MemOk — Dashboard"));
+    assert!(html.contains(r#"<script type="module" src="/dashboard.js"></script>"#));
+    for (path, declaration) in [
+        ("/dashboard.js", r#"from "./i18n.js""#),
+        ("/i18n.js", "export function t("),
+    ] {
+        let mut script = agent.get(format!("{base}{path}")).call().unwrap();
+        assert_eq!(
+            script.headers()["content-type"],
+            "text/javascript; charset=utf-8"
+        );
+        assert!(
+            script
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+                .contains(declaration)
+        );
+    }
     let health: Value = agent
         .get(format!("{base}/api/health"))
         .call()
@@ -119,4 +137,32 @@ fn dashboard_validates_host_origin_and_mutation_token() {
     assert_eq!(accepted.status(), 400);
     let body: Value = accepted.body_mut().read_json().unwrap();
     assert_eq!(body["message"], "No vault configured");
+
+    let config_path = home.path().join(".config/memok/config.toml");
+    let vault = home.path().join("vault");
+    std::fs::create_dir(&vault).unwrap();
+    std::fs::write(vault.join("first.md"), "first").unwrap();
+    let mut config: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config.insert(
+        "vaults".into(),
+        toml::Value::Array(vec![toml::Value::String(vault.display().to_string())]),
+    );
+    std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    let inventory = || -> Value {
+        agent
+            .get(format!("{base}/api/stats"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    assert_eq!(inventory()["vault_file_count"], 1);
+    std::fs::write(vault.join("second.md"), "second").unwrap();
+    assert_eq!(
+        inventory()["vault_file_count"],
+        1,
+        "dashboard should reuse its recent inventory"
+    );
 }

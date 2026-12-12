@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use subtle::ConstantTimeEq;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -41,6 +41,7 @@ struct Dashboard {
     pending: Arc<AtomicBool>,
     ollama: Mutex<Option<Child>>,
     http: ureq::Agent,
+    inventory: Mutex<Option<(Option<SystemTime>, Instant, Value)>>,
 }
 
 pub fn serve(path: &Path, port: Option<u16>) -> io::Result<()> {
@@ -62,6 +63,7 @@ pub fn serve(path: &Path, port: Option<u16>) -> io::Result<()> {
         port: address.port(),
         pending: Arc::new(AtomicBool::new(false)),
         ollama: Mutex::new(None),
+        inventory: Mutex::new(None),
         http: ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
@@ -198,7 +200,8 @@ impl Dashboard {
             "/api/vaults" => reply(
                 200,
                 json!({"vaults":vaults.roots().iter().map(|root|
-                json!({"name":root.file_name().unwrap_or_default().to_string_lossy(),"path":root})
+                json!({"name":root.file_name().unwrap_or_default().to_string_lossy(),
+                    "path":root.canonicalize().unwrap_or_else(|_| root.clone())})
             ).collect::<Vec<_>>()}),
             ),
             "/api/stats" => reply(200, self.stats(&config, &vaults)),
@@ -340,6 +343,34 @@ impl Dashboard {
             stats["pgvector_version"] = json!(vector.unwrap_or_else(|| "—".into()));
             stats["db_size_human"] = json!(format!("{:.1} MiB", bytes as f64 / 1048576.));
         }
+        if let Some(fields) = self.inventory_stats(config, vaults).as_object() {
+            stats
+                .as_object_mut()
+                .expect("stats object")
+                .extend(fields.clone());
+        }
+        stats["search_metrics"] = crate::search_metrics::snapshot(&self.path);
+        if let Ok(Some(state)) = crate::index_worker::State::load(&self.path) {
+            stats["index_state"] = json!(state.description());
+            stats["index_error"] = json!(state.operation_error());
+            stats["index_failures"] = json!(state.failures);
+        }
+        stats
+    }
+    fn inventory_stats(&self, config: &index::Config, vaults: &Vaults) -> Value {
+        let modified = |path: &Path| fs::metadata(path).and_then(|data| data.modified()).ok();
+        let config_modified = modified(&self.path);
+        let mut snapshot = self
+            .inventory
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((key, updated, data)) = snapshot.as_ref()
+            && *key == config_modified
+            && updated.elapsed() < Duration::from_secs(60)
+        {
+            return data.clone();
+        }
+        let mut stats = json!({});
         let paths = index::current_paths(vaults);
         if let Ok(paths) = &paths {
             stats["vault_file_count"] =
@@ -360,6 +391,7 @@ impl Dashboard {
                                 .is_some_and(|paths| paths.contains(&note.path))
                         })
                         .count();
+                    stats["matched_note_count"] = json!(indexed);
                     stats["unindexed_count"] = json!(
                         paths
                             .values()
@@ -374,12 +406,7 @@ impl Dashboard {
             }
             Err(error) => stats["db_error"] = json!(error.to_string()),
         }
-        stats["search_metrics"] = crate::search_metrics::snapshot(&self.path);
-        if let Ok(Some(state)) = crate::index_worker::State::load(&self.path) {
-            stats["index_state"] = json!(state.description());
-            stats["index_error"] = json!(state.operation_error());
-            stats["index_failures"] = json!(state.failures);
-        }
+        *snapshot = Some((config_modified, Instant::now(), stats.clone()));
         stats
     }
 }
