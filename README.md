@@ -76,7 +76,7 @@ Run `memok --help` to see the available flags.
 | `recent_changes` | List recently changed Markdown files in the first configured folder. |
 | `search_vault` | Search indexed files by keyword, meaning, or both. |
 | `get_note_connections` | Find related files through indexed Markdown wikilinks. |
-| `list_indexed_notes`, `reindex_vault` | List indexed files or request an index rebuild. |
+| `list_indexed_notes`, `reindex_vault` | List indexed files or update the index in the background. |
 | `write_file`, `append_content` | Write or append to files when the client has write access. |
 
 See the [user guide](docs/guide.md) for database setup, search settings, and index maintenance.

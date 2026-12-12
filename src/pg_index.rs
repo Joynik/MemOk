@@ -1,7 +1,5 @@
 use crate::{
-    index::{
-        Hit, IndexedNote, Reindex, Search, Settings, SyncReport, passages, sync_notes, sync_vaults,
-    },
+    index::{Hit, IndexedNote, Search, Settings, SyncReport, passages, sync_notes, sync_vaults},
     ollama,
     vault::Vaults,
 };
@@ -122,7 +120,7 @@ impl Store {
         &mut self,
         vaults: &Vaults,
         settings: &ollama::Settings,
-        progress: &mut Reindex,
+        force: bool,
         dimension: usize,
     ) -> io::Result<SyncReport> {
         let locked: bool = self
@@ -136,7 +134,7 @@ impl Store {
                 "PostgreSQL index already running",
             ));
         }
-        let result = self.sync_locked(vaults, settings, progress, dimension);
+        let result = self.sync_locked(vaults, settings, force, dimension);
         let unlock = self
             .client
             .execute("SELECT pg_advisory_unlock($1)", &[&INDEX_LOCK])
@@ -148,7 +146,7 @@ impl Store {
         &mut self,
         vaults: &Vaults,
         settings: &ollama::Settings,
-        progress: &mut Reindex,
+        force: bool,
         dimension: usize,
     ) -> io::Result<SyncReport> {
         let ollama = ollama::Ollama::new(settings);
@@ -169,13 +167,12 @@ impl Store {
                 .map(|row| (row.get(0), row.get(1)))
                 .collect();
             let previously_indexed = !existing.is_empty();
-            let mut completed = progress.completed(vault);
             sync_notes(vaults, root, previously_indexed, |path, body| {
                 let hash = Sha256::digest(body.as_bytes());
                 let unchanged = existing
                     .remove(path)
                     .is_some_and(|previous| previous == hash.as_slice());
-                if unchanged && completed.as_ref().is_none_or(|paths| paths.contains(path)) {
+                if unchanged && !force {
                     return Ok(());
                 }
                 let parts = passages(body);
@@ -228,9 +225,6 @@ impl Store {
                     .map_err(db)?;
                 }
                 tx.commit().map_err(db)?;
-                if let Some(paths) = completed.as_deref_mut() {
-                    paths.insert(path.to_owned());
-                }
                 *changed += 1;
                 Ok(())
             })?;

@@ -148,19 +148,18 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
         ensure_available(&config)?;
         let dimension = ollama::Ollama::new(&config.ollama).dimension()?;
         owns_target = true;
-        let mut progress = index::Reindex::new(true);
         let (written, verified) = match backend {
             "qdrant" => {
                 let store = index::Qdrant::connect(&config.index)?;
                 let count = store
-                    .sync(&vaults, &config.ollama, &mut progress, dimension)?
+                    .sync(&vaults, &config.ollama, true, dimension)?
                     .complete()?;
                 (count, store.note_count()?)
             }
             "postgres" => {
                 let mut store = pg_index::Store::connect(&config.index)?;
                 let count = store
-                    .sync(&vaults, &config.ollama, &mut progress, dimension)?
+                    .sync(&vaults, &config.ollama, true, dimension)?
                     .complete()?;
                 (count, store.note_count()?)
             }

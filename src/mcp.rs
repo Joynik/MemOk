@@ -31,7 +31,7 @@ pub fn serve(vaults: Arc<Vaults>, allow_write: bool, path: &std::path::Path) -> 
                 }
             }}),
             json!({"name":"list_indexed_notes","description":"List indexed notes and timestamps","inputSchema":{"type":"object","properties":{}}}),
-            json!({"name":"reindex_vault","description":"Rebuild the note index in the background","inputSchema":{"type":"object","properties":{}}}),
+            json!({"name":"reindex_vault","description":"Update the note index in the background","inputSchema":{"type":"object","properties":{}}}),
         ]);
     }
     let worker = config
@@ -88,10 +88,10 @@ pub fn serve(vaults: Arc<Vaults>, allow_write: bool, path: &std::path::Path) -> 
                             index::connections(config.as_deref(), &vaults, &params["arguments"])
                         }
                         ("list_indexed_notes", Some(config)) => index::list(config),
-                        ("reindex_vault", Some(_)) => worker
-                            .as_ref()
-                            .ok_or_else(|| io::Error::other("Set vaults in config.toml"))
-                            .and_then(|worker| worker.rebuild(true)),
+                        ("reindex_vault", Some(_)) => match &worker {
+                            Some(worker) => worker.reindex(&vaults),
+                            None => Ok("No vault configured. Set vaults in config.toml.".into()),
+                        },
                         _ => vaults.call(name, &params["arguments"]),
                     }
                 };

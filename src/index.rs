@@ -400,7 +400,7 @@ impl Qdrant {
         &self,
         vaults: &Vaults,
         ollama: &ollama::Settings,
-        progress: &mut Reindex,
+        force: bool,
         dimension: usize,
     ) -> io::Result<SyncReport> {
         let client = ollama::Ollama::new(ollama);
@@ -416,7 +416,6 @@ impl Qdrant {
         Ok(sync_vaults(vaults, |root, vault, changed| {
             let mut existing_notes = old.remove(vault).unwrap_or_default();
             let previously_indexed = !existing_notes.is_empty();
-            let mut completed = progress.completed(vault);
             sync_notes(vaults, root, previously_indexed, |path, text| {
                 let existing = existing_notes.remove(path).unwrap_or_default();
                 let mut hash = String::with_capacity(64);
@@ -424,7 +423,7 @@ impl Qdrant {
                     use std::fmt::Write;
                     write!(&mut hash, "{byte:02x}").expect("writing to a string cannot fail");
                 }
-                if completed.as_ref().is_none_or(|paths| paths.contains(path))
+                if !force
                     && existing.iter().any(|point| point.payload.kind == "note")
                     && existing.iter().all(|point| {
                         point.payload.hash == hash && point.payload.model == ollama.model
@@ -473,9 +472,6 @@ impl Qdrant {
                     .map(|old| old.id)
                     .collect();
                 self.delete(stale)?;
-                if let Some(paths) = completed.as_deref_mut() {
-                    paths.insert(path.to_owned());
-                }
                 *changed += 1;
                 Ok(())
             })?;
@@ -651,20 +647,6 @@ impl SyncReport {
     }
 }
 
-pub struct Reindex(Option<BTreeMap<String, BTreeSet<String>>>);
-
-impl Reindex {
-    pub fn new(force: bool) -> Self {
-        Self(force.then(BTreeMap::new))
-    }
-
-    pub fn completed(&mut self, vault: &str) -> Option<&mut BTreeSet<String>> {
-        self.0
-            .as_mut()
-            .map(|vaults| vaults.entry(vault.to_owned()).or_default())
-    }
-}
-
 pub fn sync_notes(
     vaults: &Vaults,
     root: &std::path::Path,
@@ -731,19 +713,19 @@ pub fn sync(
     path: &std::path::Path,
     force: bool,
 ) -> io::Result<usize> {
-    sync_with_probe(config, vaults, path, &mut Reindex::new(force), |settings| {
+    let _lock = lock(path)?;
+    sync_locked(config, vaults, path, force, |settings| {
         ollama::Ollama::new(settings).dimension()
     })
 }
 
-pub fn sync_with_probe(
+pub(crate) fn sync_locked(
     config: &Config,
     vaults: &Vaults,
     path: &std::path::Path,
-    progress: &mut Reindex,
+    force: bool,
     probe: impl FnOnce(&ollama::Settings) -> io::Result<usize>,
 ) -> io::Result<usize> {
-    let _lock = lock(path)?;
     if vaults.roots().is_empty() {
         return Err(io::Error::other("Set vaults in config.toml"));
     }
@@ -753,9 +735,9 @@ pub fn sync_with_probe(
     }
     let result = probe(&config.ollama).and_then(|dimension| match config.index.backend.as_str() {
         "qdrant" => Qdrant::connect(&config.index)
-            .and_then(|store| store.sync(vaults, &config.ollama, progress, dimension)),
+            .and_then(|store| store.sync(vaults, &config.ollama, force, dimension)),
         "postgres" => crate::pg_index::Store::connect(&config.index)
-            .and_then(|mut store| store.sync(vaults, &config.ollama, progress, dimension)),
+            .and_then(|mut store| store.sync(vaults, &config.ollama, force, dimension)),
         _ => Err(io::Error::other("Unknown index backend")),
     });
     let state = match &result {

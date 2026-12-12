@@ -198,8 +198,7 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
                     for id in body["points"].as_array().unwrap() {
                         assert!(points.remove(id.as_str().unwrap()).is_some());
                     }
-                    assert!(points.is_empty());
-                    saw_delete = true;
+                    saw_delete = points.is_empty();
                     (200, json!({"result":{"status":"completed"}}))
                 }
                 _ => panic!("Unexpected request {method} {path}"),
@@ -256,24 +255,40 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
     }
     let state = config.join("index-state.json");
     let initial = wait_for_state(&state, |report| report["status"] == "ready");
-    writeln!(
-        input,
-        "{}",
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-            "name":"reindex_vault","arguments":{}
-        }})
-    )
-    .unwrap();
-    let mut line = String::new();
-    output.read_line(&mut line).unwrap();
-    let response: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(response["id"], 3);
-    assert!(response["result"].get("isError").is_none(), "{response}");
+    let mut reindex_request = |id| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"reindex_vault","arguments":{}
+            }})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id);
+        assert!(response["result"].get("isError").is_none(), "{response}");
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(config.join("index.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(reindex_request(3).contains("Re-index already in progress"));
+    assert_eq!(note_writes.load(Ordering::Acquire), 1);
+    drop(lock);
+    assert!(reindex_request(4).contains("Re-indexing started in background"));
     wait_for_state(&state, |report| {
         report["status"] == "ready"
-            && report["detail"] == "1 notes updated"
+            && report["detail"] == "0 notes updated"
             && report["updated_at"] != initial["updated_at"]
     });
+    assert_eq!(note_writes.load(Ordering::Acquire), 1);
 
     drop(input);
     assert!(mcp.wait().unwrap().success());
@@ -321,6 +336,7 @@ fn reindex_search_and_preserve_index_until_an_empty_vault_is_explicitly_pruned()
         report["status"] == "ready" && report["detail"] == "0 notes updated"
     });
     let before = note_writes.load(Ordering::Acquire);
+    fs::write(vault.join("test.md"), format!("改{}", "界".repeat(1299))).unwrap();
     fs::write(vault.join("broken.md"), "unembeddable-test-note").unwrap();
     writeln!(
         worker.stdin.as_mut().unwrap(),

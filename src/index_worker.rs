@@ -3,13 +3,12 @@ use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
@@ -22,7 +21,8 @@ const POLL: Duration = Duration::from_secs(5);
 
 pub struct Worker {
     wake: SyncSender<()>,
-    force: Arc<AtomicBool>,
+    requested: Arc<Mutex<Option<File>>>,
+    path: PathBuf,
     _watcher: Option<notify::RecommendedWatcher>,
 }
 
@@ -33,8 +33,9 @@ impl Worker {
         path: PathBuf,
     ) -> io::Result<Self> {
         let (wake, pending) = mpsc::sync_channel(1);
-        let force = Arc::new(AtomicBool::new(false));
-        let force_in_worker = Arc::clone(&force);
+        let requested = Arc::new(Mutex::new(None));
+        let requests = Arc::clone(&requested);
+        let worker_path = path.clone();
         let automatic = config.auto_index;
         let mut rescan = RESCAN;
         let polled = |root: &Path| {
@@ -92,9 +93,9 @@ impl Worker {
         thread::Builder::new()
             .name("memok-index".into())
             .spawn(move || {
+                let path = worker_path;
                 let mut retry = Duration::from_secs(2);
                 let mut wait = rescan;
-                let mut progress = None;
                 #[cfg(target_os = "macos")]
                 let mut notice = automatic.then_some(None);
                 loop {
@@ -104,7 +105,7 @@ impl Worker {
                             Err(RecvTimeoutError::Timeout) => {}
                             Ok(()) => {
                                 let deadline = Instant::now() + DEBOUNCE;
-                                while !force_in_worker.load(Ordering::Acquire) {
+                                while requests.lock().expect("index request mutex").is_none() {
                                     match pending.recv_timeout(
                                         deadline.saturating_duration_since(Instant::now()),
                                     ) {
@@ -118,17 +119,10 @@ impl Worker {
                     } else if pending.recv().is_err() {
                         break;
                     }
-                    if force_in_worker.swap(false, Ordering::AcqRel) {
-                        progress = Some(index::Reindex::new(true));
-                    }
-                    let full = progress.is_some();
-                    let mut incremental = index::Reindex::new(false);
-                    let result = index::sync_with_probe(
-                        &config,
-                        &vaults,
-                        &path,
-                        progress.as_mut().unwrap_or(&mut incremental),
-                        |settings| {
+                    let reservation = requests.lock().expect("index request mutex").take();
+                    let lock = reservation.map_or_else(|| index::lock(&path), Ok);
+                    let result = lock.and_then(|_lock| {
+                        index::sync_locked(&config, &vaults, &path, false, |settings| {
                             #[cfg(target_os = "macos")]
                             if let Some(cancel) = &mut notice
                                 && cancel.is_none()
@@ -142,11 +136,11 @@ impl Worker {
                                 notice = None;
                             }
                             result
-                        },
-                    );
+                        })
+                    });
                     match result {
                         Ok(count) => {
-                            if count != 0 || full {
+                            if count != 0 {
                                 crate::runtime::log(
                                     &path,
                                     false,
@@ -156,7 +150,6 @@ impl Worker {
                             }
                             wait = rescan;
                             retry = Duration::from_secs(2);
-                            progress = None;
                         }
                         Err(error) => {
                             if error.kind() != io::ErrorKind::WouldBlock {
@@ -169,29 +162,44 @@ impl Worker {
                             }
                             wait = retry;
                             retry = (retry * 2).min(RESCAN);
-                            if !automatic {
-                                progress = None;
-                            }
                         }
                     }
                 }
             })?;
         Ok(Self {
             wake,
-            force,
+            requested,
+            path,
             _watcher: watcher,
         })
     }
 
-    pub fn rebuild(&self, full: bool) -> io::Result<String> {
-        if full {
-            self.force.store(true, Ordering::Release);
-        }
+    pub fn reindex(&self, vaults: &Vaults) -> io::Result<String> {
+        let lock = match index::lock(&self.path) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok("Re-index already in progress (held by another process). Use list_indexed_notes to check its progress.".into());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut requested = self.requested.lock().expect("index request mutex");
+        *requested = Some(lock);
         match self.wake.try_send(()) {
             Ok(()) | Err(TrySendError::Full(())) => {
-                Ok("Reindex requested. Use memok status to check progress.".into())
+                let roots = vaults
+                    .roots()
+                    .iter()
+                    .map(|root| root.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(format!(
+                    "Re-indexing started in background for: {roots}\nUse list_indexed_notes to check progress."
+                ))
             }
-            Err(TrySendError::Disconnected(())) => Err(io::Error::other("Index worker stopped")),
+            Err(TrySendError::Disconnected(())) => {
+                *requested = None;
+                Err(io::Error::other("Index worker stopped"))
+            }
         }
     }
 }
