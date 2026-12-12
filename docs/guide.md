@@ -25,9 +25,10 @@ you change its registration. Use `memok disconnect CLIENT` to remove that regist
 
 ## Configure search and indexing
 
-Run `memok reindex` once the configured database and Ollama are running. MCP clients can request
-indexing with `reindex_vault` and list indexed notes with `list_indexed_notes`. Use `memok status`
-for service health and the last indexing state.
+Run `memok reindex` for a full reindex once the configured database and Ollama are running. MCP
+clients can use `reindex_vault` to update changed files in the background. If indexing is already
+running, the command reports that immediately. Use `list_indexed_notes` to inspect indexed files or
+`memok status` to see service health and the last indexing state.
 
 Use `search_vault` for keyword, semantic, or hybrid search. Keyword search uses the index's text
 search and can work while Ollama is unavailable. Semantic search uses the configured Ollama
@@ -116,27 +117,6 @@ cargo test --locked --test postgres_index -- --ignored --test-threads=1
 The defaults use Ollama at `http://127.0.0.1:11434` and the `all-minilm:latest` embedding model. The
 migration test also needs `qwen3-embedding:0.6b` by default. Override these values with
 `MEMOK_TEST_OLLAMA_URL`, `MEMOK_TEST_OLLAMA_MODEL`, and `MEMOK_TEST_MIGRATION_MODEL`.
-
-## Credits
-
-The dashboard includes code from Obsidian Semantic MCP contributors. See
-[the dashboard license](../src/dashboard_ui/LICENSE).
-
-### Compare with Obsidian Semantic MCP
-
-Build MemOk and run the comparison with a local checkout of the reference project. Use the reference
-project's Python environment. The comparison uses temporary vaults.
-
-```sh
-mise run build
-../obsidian-semantic-mcp/.venv/bin/python -B tests/compare_osm.py ../obsidian-semantic-mcp target/debug/memok
-```
-
-Set `PARITY_QDRANT_URL` to a fresh disposable local Qdrant instance to compare indexed search and
-wikilinks. The comparison creates indexes in that instance. This check needs Ollama with
-`all-minilm:latest`. Set `PARITY_OLLAMA_URL` if Ollama uses a different local address. Set
-`PARITY_POSTGRES_URL` to a fresh local pgvector database with a name ending in `_test` to compare
-the same scenarios against PostgreSQL. The comparison creates tables in that database.
 
 ## Publish releases
 
