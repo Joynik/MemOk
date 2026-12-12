@@ -74,7 +74,7 @@ async function dashboard() {
     return translations;
   });
   await module.evaluate();
-  return { get, setSearchReply: reply => { searchReply = reply; } };
+  return { get, context, setSearchReply: reply => { searchReply = reply; } };
 }
 
 test('language changes translate an empty search and preserve server errors', async () => {
@@ -103,4 +103,43 @@ test('same-name vaults use distinct paths and coverage excludes orphaned records
     ['/two/Notes', '/two/Notes'],
   ]);
   assert.equal(get('d-indexed').textContent, '75% coverage');
+});
+
+test('only the latest search renders, including network failures', async () => {
+  const { get, context } = await dashboard();
+  const search = get('btn-search').events.click[0];
+  get('search-query').value = 'old';
+  let finish;
+  let signal;
+  context.fetch = (_, options) => {
+    signal = options.signal;
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const pending = search();
+  get('search-query').value = 'new';
+  context.fetch = async () => { throw new Error('offline'); };
+  await search();
+  assert.equal(signal.aborted, true);
+  finish({ json: async () => ({ results: [] }) });
+  await pending;
+  assert.equal(get('search-results').children[0].textContent, 'Search failed');
+});
+
+test('prune requires confirmation and reports the removed count', async () => {
+  const { get, context } = await dashboard();
+  const prune = get('btn-prune').events.click[0];
+  const calls = [];
+  const original = context.fetch;
+  context.fetch = async (url, options) => {
+    if (url !== '/api/prune') return original(url, options);
+    calls.push([options.method, options.headers.Authorization]);
+    return { json: async () => ({ ok: true, deleted: 2 }) };
+  };
+  context.confirm = () => false;
+  await prune();
+  assert.equal(calls.length, 0);
+  context.confirm = () => true;
+  await prune();
+  assert.deepEqual(calls, [['POST', 'Bearer test-token']]);
+  assert.equal(get('prune-status').textContent, 'Removed: 2');
 });

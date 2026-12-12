@@ -74,8 +74,9 @@ Use `memok migrate --embedding-model MODEL` to rebuild with another embedding mo
 Add `--dry-run` to check the target and preview the changes.
 
 MemOk builds a separate index and activates it after verification. The previous index stays in its
-original collection or schema. Restart MCP clients after activation. Use **Safe Rebuild** in the
-dashboard to replace a collection created before MemOk recorded its search profile.
+original collection or schema. MCP picks up the active index on its next request. Use
+**Safe Rebuild** in the dashboard to replace a collection created before MemOk recorded its search
+profile.
 
 ## Operate MemOk
 
@@ -98,8 +99,8 @@ exposes aggregate search metrics at `/metrics`. The dashboard refreshes its shar
 snapshot at most once per minute.
 
 Automatic indexing preserves existing entries when a previously indexed vault appears empty. Check
-that its disk is mounted before using **Prune** to remove entries after intentionally deleting the
-last note.
+that its disk is mounted before using **Prune index** to remove entries after intentionally deleting
+the last note.
 
 Use `memok open --vault /path/to/vault --dry-run "Notes/My Note.md"` to print the Obsidian URI for
 an existing note. Remove `--dry-run` to request a tab in Obsidian.

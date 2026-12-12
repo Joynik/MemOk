@@ -2,6 +2,20 @@
 // Portuguese, Simplified Chinese, Japanese.
 const LANGUAGES = ["en", "ru", "uk", "fr", "es", "de", "pt", "zh", "ja"];
 const TRANSLATIONS = {
+    "Prune index": ["Prune index", "Очистить индекс", "Очистити індекс", "Purger l’index", "Limpiar índice", "Index bereinigen", "Limpar índice", "清理索引", "インデックスを整理"],
+    "Removed": ["Removed", "Удалено", "Видалено", "Supprimés", "Eliminados", "Entfernt", "Removidos", "已删除", "削除済み"],
+    "Search failed": ["Search failed", "Ошибка поиска", "Помилка пошуку", "Échec de la recherche", "Error de búsqueda", "Suche fehlgeschlagen", "Falha na pesquisa", "搜索失败", "検索に失敗しました"],
+    "Remove stale index entries? Check that all vaults are mounted first.": [
+        "Remove stale index entries? Check that all vaults are mounted first.",
+        "Удалить устаревшие записи индекса? Сначала проверьте, что все хранилища подключены.",
+        "Видалити застарілі записи індексу? Спочатку перевірте, чи підключено всі сховища.",
+        "Supprimer les entrées obsolètes ? Vérifiez que tous les coffres sont montés.",
+        "¿Eliminar entradas obsoletas? Compruebe que todas las bóvedas estén montadas.",
+        "Veraltete Einträge löschen? Prüfen Sie zuerst, ob alle Tresore eingebunden sind.",
+        "Remover entradas obsoletas? Verifique se todos os cofres estão montados.",
+        "删除过期索引项？请先确认所有库均已挂载。",
+        "古いインデックス項目を削除しますか？すべての保管庫がマウントされていることを確認してください。",
+    ],
     Dashboard: [
         "Dashboard",
         "Панель",

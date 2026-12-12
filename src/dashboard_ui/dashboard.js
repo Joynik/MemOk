@@ -4,6 +4,7 @@ const DASHBOARD_TOKEN = document.querySelector('meta[name="memok-token"]').conte
 const THEME_KEY = 'memok-dashboard-theme';
 let dashboardInstance = null;
 let searchResult = null;
+let activeSearch = null;
 const customSelects = new Map();
 
 function savedTheme() {
@@ -205,6 +206,27 @@ async function pollReindexDone(id) {
   }
 }
 
+async function pruneIndex() {
+  if (!confirm(t('Remove stale index entries? Check that all vaults are mounted first.'))) { return; }
+  const button = document.getElementById('btn-prune');
+  const status = document.getElementById('prune-status');
+  button.disabled = true;
+  status.textContent = '';
+  try {
+    const response = await fetch('/api/prune', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + DASHBOARD_TOKEN },
+    });
+    const result = await response.json();
+    status.textContent = result.ok ? t('Removed') + ': ' + result.deleted : result.message || t('Failed');
+    if (result.ok) { await fetchStats(); }
+  } catch {
+    status.textContent = t('Error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function triggerReindex(full) {
   if (full && !confirm(t('Build a new index, then switch to it? The previous index will be archived.'))) {
     return;
@@ -263,8 +285,18 @@ async function testSearch() {
   const vault = document.getElementById('search-vault').value;
   let url = `/api/search?q=${encodeURIComponent(q)}&limit=${limit}&min_similarity=${minSim}&mode=${mode}`;
   if (vault) {url += `&vault=${encodeURIComponent(vault)}`;}
-  const res = await fetch(url);
-  searchResult = await res.json();
+  activeSearch?.abort();
+  const controller = new AbortController();
+  activeSearch = controller;
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    const data = await res.json();
+    if (controller.signal.aborted) { return; }
+    searchResult = data;
+  } catch {
+    if (controller.signal.aborted) { return; }
+    searchResult = { error: t('Search failed') };
+  }
   renderSearchResult(searchResult);
 }
 
@@ -461,5 +493,6 @@ setInterval(() => {
 document.getElementById('btn-ollama').addEventListener('click', startOllama);
 document.getElementById('btn-reindex').addEventListener('click', () => triggerReindex(false));
 document.getElementById('btn-rebuild').addEventListener('click', () => triggerReindex(true));
+document.getElementById('btn-prune').addEventListener('click', pruneIndex);
 document.getElementById('btn-search').addEventListener('click', testSearch);
 document.getElementById('recent-toggle').addEventListener('click', toggleRecent);
