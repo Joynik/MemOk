@@ -150,18 +150,12 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
         )?;
         config["dashboard"]["port"] =
             value(i64::from(port.parse::<u16>().map_err(io::Error::other)?));
-        let archive = config["excluded_directories"]
-            .as_array()
-            .and_then(|dirs| dirs.get(0))
-            .and_then(|name| name.as_str())
-            .unwrap_or_default();
-        let archive = prompt("Excluded directory (type - to include all)", archive)?;
-        let excluded = if archive.is_empty() || archive == "-" {
-            Array::new()
-        } else {
-            [archive.as_str()].into_iter().collect()
-        };
-        config["excluded_directories"] = value(excluded);
+        println!("Excluded directories: {}", config["excluded_directories"]);
+        let archive = prompt(
+            "New exclusion (blank to keep all exclusions, - to clear)",
+            "",
+        )?;
+        update_exclusions(&mut config, &archive)?;
         check = yes("Check Ollama and the database now?")?;
         for client in Client::ALL {
             if yes(&format!("Connect {client}?"))? {
@@ -301,4 +295,27 @@ fn yes(label: &str) -> io::Result<bool> {
         prompt(label, "y/N")?.to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+fn update_exclusions(config: &mut DocumentMut, name: &str) -> io::Result<()> {
+    let dirs = config["excluded_directories"]
+        .as_array_mut()
+        .ok_or_else(|| io::Error::other("excluded_directories must be an array"))?;
+    if name == "-" {
+        dirs.clear();
+    } else if !name.is_empty() && !dirs.iter().any(|dir| dir.as_str() == Some(name)) {
+        dirs.push(name);
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_keeps_exclusions_until_explicitly_cleared() {
+    let mut doc: DocumentMut = r#"excluded_directories = ["Archive", "Private"]"#.parse().unwrap();
+    for input in ["", "Private", "Personal"] {
+        update_exclusions(&mut doc, input).unwrap();
+    }
+    assert_eq!(doc["excluded_directories"].as_array().unwrap().len(), 3);
+    update_exclusions(&mut doc, "-").unwrap();
+    assert!(doc["excluded_directories"].as_array().unwrap().is_empty());
 }
