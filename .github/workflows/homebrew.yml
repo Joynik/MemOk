@@ -1,0 +1,131 @@
+name: Update MemOk in Homebrew
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+    secrets:
+      HOMEBREW_TAP_SSH_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published MemOk release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memok-homebrew-tap
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check tap credentials
+        shell: bash
+        env:
+          TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+        run: |
+          if [[ -z "$TAP_SSH_KEY" ]]; then
+            echo 'Set HOMEBREW_TAP_SSH_KEY to a deploy key with write access to Joynik/homebrew-tap.' >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Joynik/homebrew-tap
+          ref: main
+          ssh-key: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+
+      - name: Update the formula from the latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Expected a stable MAJOR.MINOR.PATCH tag.' >&2
+            exit 1
+          fi
+
+          release="$RUNNER_TEMP/memok-release.json"
+          gh api "repos/$GH_REPO/releases/latest" > "$release"
+          if [[ "$(jq -er '.tag_name' "$release")" != "$VERSION" ]]; then
+            echo "Skipping $VERSION because it is not the latest release."
+            exit 0
+          fi
+
+          digest() {
+            jq -er --arg name "memok-$VERSION-$1.tar.gz" '
+              .assets[] | select(.name == $name and .state == "uploaded")
+              | .digest | strings | select(test("^sha256:[0-9a-f]{64}$")) | split(":")[1]
+            ' "$release"
+          }
+          macos_arm=$(digest aarch64-apple-darwin)
+          linux_arm=$(digest aarch64-unknown-linux-gnu)
+          linux_x64=$(digest x86_64-unknown-linux-gnu)
+
+          cat > Formula/memok.rb <<FORMULA
+          class Memok < Formula
+            desc "Search Obsidian vaults from MCP clients"
+            homepage "https://github.com/Joynik/MemOk"
+            version "$VERSION"
+
+            livecheck do
+              url :stable
+              strategy :github_latest
+            end
+
+            on_macos do
+              depends_on macos: :big_sur
+              depends_on arch: :arm64
+              url "https://github.com/Joynik/MemOk/releases/download/#{version}/memok-#{version}-aarch64-apple-darwin.tar.gz"
+              sha256 "$macos_arm"
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/Joynik/MemOk/releases/download/#{version}/memok-#{version}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "$linux_arm"
+              end
+
+              on_intel do
+                url "https://github.com/Joynik/MemOk/releases/download/#{version}/memok-#{version}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "$linux_x64"
+              end
+            end
+
+            def install
+              bin.install "memok"
+            end
+
+            test do
+              assert_match "memok #{version}", shell_output("#{bin}/memok --version")
+            end
+          end
+          FORMULA
+
+          ruby -c Formula/memok.rb
+          git add Formula/memok.rb
+          git diff --cached --check
+          if git diff --cached --quiet; then
+            echo 'The tap already contains this release.'
+            exit 0
+          fi
+
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "chore(memok): update to $VERSION"
+          git pull --rebase origin main
+          if [[ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" != "$VERSION" ]]; then
+            echo "Skipping $VERSION because a newer release was published."
+            exit 0
+          fi
+          git push origin HEAD:main

@@ -1,0 +1,133 @@
+name: Release MemOk
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    env:
+      RUST_VERSION: '1.100.1'
+      RUST_TARGET: ${{ matrix.target }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      CARGO_TARGET_DIR: target
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "$RUST_TARGET"
+
+      - name: Test and package the binary
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Expected a stable MAJOR.MINOR.PATCH tag.' >&2
+            exit 1
+          fi
+          cargo +"$RUST_VERSION" test --locked --all-targets
+          cargo +"$RUST_VERSION" build --locked --release --target "$RUST_TARGET" --bin memok
+          binary="$CARGO_TARGET_DIR/$RUST_TARGET/release/memok"
+          version=$("$binary" --version)
+          if [[ "$version" != "memok $RELEASE_TAG" ]]; then
+            printf 'Tag %s does not match binary version %s.\n' "$RELEASE_TAG" "$version" >&2
+            exit 1
+          fi
+          mkdir -p dist/package
+          cp "$binary" README.md dist/package/
+          cp src/dashboard_ui/LICENSE dist/package/LICENSE-dashboard
+          tar -czf "dist/memok-$RELEASE_TAG-$RUST_TARGET.tar.gz" -C dist/package \
+            memok README.md LICENSE-dashboard
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: memok-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: memok-publish-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: memok-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish all archives with changelog notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if published=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease \
+            --jq '(.isDraft or .isPrerelease) | not') && [[ "$published" == true ]]; then
+            echo 'This release is already published.'
+            exit 0
+          fi
+
+          archives=(
+            "dist/memok-$RELEASE_TAG-aarch64-apple-darwin.tar.gz"
+            "dist/memok-$RELEASE_TAG-aarch64-unknown-linux-gnu.tar.gz"
+            "dist/memok-$RELEASE_TAG-x86_64-unknown-linux-gnu.tar.gz"
+          )
+          for archive in "${archives[@]}"; do
+            test -s "$archive"
+          done
+
+          notes="$RUNNER_TEMP/memok-release-notes.md"
+          awk -v heading="## $RELEASE_TAG — " '
+            index($0, heading) == 1 && substr($0, length(heading) + 1) ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ {
+              section = 1
+              next
+            }
+            section && /^## / { exit }
+            section { print }
+          ' CHANGELOG.md > "$notes"
+          if ! grep -q '[^[:space:]]' "$notes"; then
+            printf 'Missing dated changelog notes for %s.\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          gh release create "$RELEASE_TAG" "${archives[@]}" \
+            --verify-tag --title "MemOk $RELEASE_TAG" --notes-file "$notes"
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: publish
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      version: ${{ github.ref_name }}
+    secrets:
+      HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
