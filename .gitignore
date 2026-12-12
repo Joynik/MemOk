@@ -51,6 +51,3 @@ target/
 # Rules here are preserved during KitFlow updates.
 # Rules in the kitflow block are replaced automatically during updates.
 # </user>
-
-# Beads / Dolt files (added by bd init)
-.beads/proxieddb/
