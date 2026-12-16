@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-16
+
 ### Changed
 
 - MCP reloads folder, exclusion and indexing settings while it runs.
