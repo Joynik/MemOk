@@ -1,44 +1,28 @@
 use crate::{index, index_worker::Worker, vault::Vaults};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::sync::Arc;
+use std::path::Path;
 
-pub fn serve(vaults: Arc<Vaults>, allow_write: bool, path: &std::path::Path) -> io::Result<()> {
+pub(crate) fn parse_settings(text: &str) -> io::Result<(Vaults, Option<index::Config>)> {
+    let raw: toml::Table = toml::from_str(text).map_err(io::Error::other)?;
+    let config = raw
+        .contains_key("index")
+        .then(|| toml::from_str(text).map_err(io::Error::other))
+        .transpose()?;
+    Ok((toml::from_str(text).map_err(io::Error::other)?, config))
+}
+
+fn settings(path: &Path) -> io::Result<(Vaults, Option<index::Config>)> {
+    parse_settings(&std::fs::read_to_string(path)?)
+}
+
+pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
     let control = crate::runtime::Control::mcp(path)?;
     control.handle_mcp_stop(path.to_owned())?;
     crate::runtime::log(path, false, "MCP server started");
     let mut output = io::stdout().lock();
-    let mut tools: Vec<Value> =
-        serde_json::from_str(include_str!("vault_tools.json")).expect("valid tool schemas");
-    tools.retain(|tool| allow_write || !is_write(tool["name"].as_str().unwrap_or_default()));
-
-    let config_text = std::fs::read_to_string(path)?;
-    let raw: toml::Table = toml::from_str(&config_text).map_err(io::Error::other)?;
-    let config = if raw.contains_key("index") {
-        Some(Arc::new(
-            toml::from_str::<index::Config>(&config_text).map_err(io::Error::other)?,
-        ))
-    } else {
-        None
-    };
-    if config.is_some() {
-        tools.extend([
-            json!({"name":"search_vault","description":"Search indexed notes by meaning, keywords, or both","inputSchema":{
-                "type":"object","required":["query"],"properties":{
-                    "query":{"type":"string"},"mode":{"type":"string","enum":["hybrid","semantic","keyword"],"default":"hybrid"},
-                    "limit":{"type":"integer","default":5},"min_similarity":{"type":"number","default":0},
-                    "vault":{"type":"string"},"graph_expand":{"type":"boolean","default":false}
-                }
-            }}),
-            json!({"name":"list_indexed_notes","description":"List indexed notes and timestamps","inputSchema":{"type":"object","properties":{}}}),
-            json!({"name":"reindex_vault","description":"Update the note index in the background","inputSchema":{"type":"object","properties":{}}}),
-        ]);
-    }
-    let worker = config
-        .as_ref()
-        .filter(|_| !vaults.roots().is_empty())
-        .map(|config| Worker::start(Arc::clone(config), Arc::clone(&vaults), path.into()))
-        .transpose()?;
+    settings(path)?;
+    let worker = Worker::start(path.into())?;
     for line in io::stdin().lock().lines() {
         let line = line?;
         let request: Value = match serde_json::from_str(&line) {
@@ -71,7 +55,13 @@ pub fn serve(vaults: Arc<Vaults>, allow_write: bool, path: &std::path::Path) -> 
                 })
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools": tools}),
+            "tools/list" => match settings(path) {
+                Ok((_, config)) => json!({"tools": tools(allow_write, config.is_some())}),
+                Err(err) => {
+                    send(&mut output, &error(id, -32603, &err.to_string()))?;
+                    continue;
+                }
+            },
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let result = if is_write(name) && !allow_write {
@@ -80,28 +70,20 @@ pub fn serve(vaults: Arc<Vaults>, allow_write: bool, path: &std::path::Path) -> 
                         "Write access is disabled",
                     ))
                 } else {
-                    match (name, &config) {
-                        (
-                            "search_vault" | "get_note_connections" | "list_indexed_notes",
-                            Some(_),
-                        ) => index::load(path).and_then(|(current, roots)| match name {
-                            "search_vault" => {
-                                index::search(&current, &roots, &params["arguments"], path)
-                            }
-                            "get_note_connections" => {
-                                index::connections(Some(&current), &roots, &params["arguments"])
-                            }
-                            _ => index::list(&current, &roots),
-                        }),
-                        ("get_note_connections", None) => {
-                            index::connections(None, &vaults, &params["arguments"])
+                    settings(path).and_then(|(vaults, config)| match (name, config.as_ref()) {
+                        ("search_vault", Some(current)) => {
+                            index::search(current, &vaults, &params["arguments"], path)
                         }
-                        ("reindex_vault", Some(_)) => match &worker {
-                            Some(worker) => worker.reindex(&vaults),
-                            None => Ok("No vault configured. Set vaults in config.toml.".into()),
-                        },
+                        ("list_indexed_notes", Some(current)) => index::list(current, &vaults),
+                        ("get_note_connections", current) => {
+                            index::connections(current, &vaults, &params["arguments"])
+                        }
+                        ("reindex_vault", Some(_)) if vaults.roots().is_empty() => {
+                            Ok("No vault configured. Set vaults in config.toml.".into())
+                        }
+                        ("reindex_vault", Some(_)) => worker.reindex(&vaults),
                         _ => vaults.call(name, &params["arguments"]),
-                    }
+                    })
                 };
                 match result {
                     Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
@@ -135,4 +117,25 @@ fn send(output: &mut impl Write, value: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut *output, value)?;
     writeln!(output)?;
     output.flush()
+}
+
+fn tools(allow_write: bool, indexed: bool) -> Vec<Value> {
+    let mut tools: Vec<Value> =
+        serde_json::from_str(include_str!("vault_tools.json")).expect("valid tool schemas");
+    tools.retain(|tool| allow_write || !is_write(tool["name"].as_str().unwrap_or_default()));
+
+    if indexed {
+        tools.extend([
+            json!({"name":"search_vault","description":"Search indexed notes by meaning, keywords, or both","inputSchema":{
+                "type":"object","required":["query"],"properties":{
+                    "query":{"type":"string"},"mode":{"type":"string","enum":["hybrid","semantic","keyword"],"default":"hybrid"},
+                    "limit":{"type":"integer","default":5},"min_similarity":{"type":"number","default":0},
+                    "vault":{"type":"string"},"graph_expand":{"type":"boolean","default":false}
+                }
+            }}),
+            json!({"name":"list_indexed_notes","description":"List indexed notes and timestamps","inputSchema":{"type":"object","properties":{}}}),
+            json!({"name":"reindex_vault","description":"Update the note index in the background","inputSchema":{"type":"object","properties":{}}}),
+        ]);
+    }
+    tools
 }

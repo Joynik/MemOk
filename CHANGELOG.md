@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changed
+
+- MCP reloads folder, exclusion and indexing settings while it runs.
+- Large notes use less memory during passage splitting and Qdrant indexing.
+- Keyword previews reuse normalized text. Recent file queries keep only the requested results.
+
+### Fixed
+
+- File operations now follow the current folder configuration and stop on invalid settings.
+- Literal search handles Greek final sigma consistently.
+
 ## 0.2.0 — 2026-12-12
 
 ### Added

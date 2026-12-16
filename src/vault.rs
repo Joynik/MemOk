@@ -1,3 +1,4 @@
+use crate::text::{fold, literal_matches};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
@@ -272,7 +273,7 @@ impl Vaults {
         if query.is_empty() {
             return Ok("Please provide a search query.".into());
         }
-        let needle = query.to_lowercase();
+        let needle = fold(query);
         let limit = bounded(args, "limit", 10, 50);
         let context = bounded(args, "context_length", 100, 100_000);
         let mut results = Vec::new();
@@ -315,7 +316,8 @@ impl Vaults {
         let days = bounded(args, "days", 30, 36_500);
         let limit = bounded(args, "limit", 10, 100);
         let cutoff = SystemTime::now() - Duration::from_secs(days as u64 * 86_400);
-        let mut files = Vec::new();
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let mut files = BinaryHeap::with_capacity(limit + 1);
         for root in self.vaults.iter().take(1) {
             let directory = Dir::open_ambient_dir(root, ambient_authority())?;
             for path in self.notes(root) {
@@ -324,12 +326,13 @@ impl Vaults {
                     .and_then(|metadata| metadata.modified())
                     && time.into_std() >= cutoff
                 {
-                    files.push((time.into_std(), self.label(root, &path)));
+                    files.push((Reverse(time.into_std()), self.label(root, &path)));
+                    if files.len() > limit {
+                        files.pop();
+                    }
                 }
             }
         }
-        files.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-        files.truncate(limit);
         if files.is_empty() {
             return Ok(format!("No files modified in the last {days} days."));
         }
@@ -337,46 +340,12 @@ impl Vaults {
             "**{} recently modified files** (last {days} days)\n",
             files.len()
         )];
-        for (modified, path) in files {
+        for (Reverse(modified), path) in files.into_sorted_vec() {
             let stamp = Timestamp::try_from(modified).map_err(io::Error::other)?;
             lines.push(format!("- {path}  _{}_", stamp.strftime("%Y-%m-%d %H:%M")));
         }
         Ok(lines.join("\n"))
     }
-}
-
-// Map only the requested matches back to original character positions.
-// A single character may expand into several lowercase characters.
-pub fn literal_matches(text: &str, needle: &str, limit: usize) -> Vec<(usize, usize)> {
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let lower: String = text.chars().flat_map(char::to_lowercase).collect();
-    let mut matches = lower.match_indices(needle).take(limit).peekable();
-    let mut ranges = Vec::new();
-    let mut offset = 0;
-    let mut start = 0;
-    for (position, letter) in text.chars().enumerate() {
-        if matches.peek().is_none() {
-            break;
-        }
-        let end = offset + letter.to_lowercase().map(char::len_utf8).sum::<usize>();
-        while let Some(&(index, _)) = matches.peek() {
-            if index >= end {
-                break;
-            }
-            if index >= offset {
-                start = position;
-            }
-            if index + needle.len() > end {
-                break;
-            }
-            ranges.push((start, position + 1));
-            matches.next();
-        }
-        offset = end;
-    }
-    ranges
 }
 
 #[test]
@@ -537,5 +506,42 @@ mod tests {
         assert_eq!(directory.entries().unwrap().count(), 1);
         replace_file(&directory, path, |file| file.write_all(b"replacement")).unwrap();
         assert_eq!(directory.read(path).unwrap(), b"replacement");
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn paths_cannot_escape(name in "[a-z]{1,18}") {
+            let vaults = Vaults { vaults: vec![PathBuf::from("/notes")], excluded_directories: vec![] };
+            for path in [format!("/{name}"), format!("{name}/../other"), format!("../{name}")] {
+                prop_assert!(vaults.resolve(&path).is_err());
+            }
+            prop_assert!(vaults.resolve(&name).is_ok());
+        }
+
+        #[test]
+        fn unicode_match_offsets_are_original_chars(text in ".{1,80}") {
+            let needle = fold(&text);
+            prop_assert_eq!(literal_matches(&text,&needle,1), vec![(0,text.chars().count())]);
+        }
+
+        #[test]
+        fn splitting_preserves_text(seed in "[a-z Σ界😀\\n]{1,60}", count in 1..120usize) {
+            let input = seed.repeat(count);
+            let chunks = crate::text::passages(&input);
+            let mut restored = chunks[0].to_owned();
+            for part in &chunks[1..] {
+                prop_assert!(part.chars().count() <= 1200);
+                let overlap:String = part.chars().take(200).collect();
+                prop_assert!(restored.ends_with(&overlap));
+                restored.extend(part.chars().skip(200));
+            }
+            prop_assert_eq!(restored,input);
+        }
     }
 }

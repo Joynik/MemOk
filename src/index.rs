@@ -1,3 +1,4 @@
+pub use crate::text::passages;
 use crate::{ollama, vault::Vaults};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -467,32 +468,38 @@ impl Qdrant {
                 }
                 let passages = passages(text);
                 let indexed_at = jiff::Timestamp::now().to_string();
-                let mut points = Vec::with_capacity(passages.len());
-                let vectors = client.embed_passages(&passages)?;
-                for (passage, (text, vector)) in passages.iter().zip(vectors).enumerate() {
-                    if vector.len() != dimension {
-                        return Err(io::Error::other(
-                            "Ollama changed vector dimension during indexing",
-                        ));
-                    }
-
-                    points.push(json!({
-                        "id":point_id(&(&vault,&path,&hash,&ollama.model,passage))?,
-                        "vector":{"dense":vector,"bm25":bm25(text)},"payload":{
-                            "kind":"passage","vault":vault,"path":path,"passage":passage,
-                            "hash":hash,"model":ollama.model,"indexed_at":indexed_at
+                const BATCH_SIZE: usize = 64;
+                let mut first_vector = None;
+                for (batch_index, batch) in passages.chunks(BATCH_SIZE).enumerate() {
+                    let vectors = client.embed_passages(batch)?;
+                    let mut points = Vec::with_capacity(batch.len());
+                    for (offset, (text, vector)) in batch.iter().zip(vectors).enumerate() {
+                        let passage = batch_index * BATCH_SIZE + offset;
+                        if passage == 0 {
+                            first_vector = Some(vector.clone());
                         }
-                    }));
-                }
-                for batch in points.chunks(64) {
-                    self.request("PUT", "/points?wait=true", json!({"points":batch}))?;
+                        if vector.len() != dimension {
+                            return Err(io::Error::other(
+                                "Ollama changed vector dimension during indexing",
+                            ));
+                        }
+
+                        points.push(json!({
+                            "id":point_id(&(&vault,&path,&hash,&ollama.model,passage))?,
+                            "vector":{"dense":vector,"bm25":bm25(text)},"payload":{
+                                "kind":"passage","vault":vault,"path":path,"passage":passage,
+                                "hash":hash,"model":ollama.model,"indexed_at":indexed_at
+                            }
+                        }));
+                    }
+                    self.request("PUT", "/points?wait=true", json!({"points":points}))?;
                 }
                 let note_id = point_id(&(&vault, &path))?;
                 self.request(
                     "PUT",
                     "/points?wait=true",
                     json!({"points":[{
-                        "id":note_id,"vector":{"dense":points[0]["vector"]["dense"]},
+                        "id":note_id,"vector":{"dense":first_vector.ok_or_else(|| io::Error::other("Missing note vector"))?},
                         "payload":{"kind":"note","vault":vault,"path":path,"text":text,
                             "graph":GraphNote::from(text),
                             "hash":hash,"model":ollama.model,"indexed_at":indexed_at}
@@ -781,7 +788,7 @@ pub fn load(path: &std::path::Path) -> io::Result<(Config, Vaults)> {
 
 pub fn sync(path: &std::path::Path, force: bool) -> io::Result<usize> {
     let _lock = lock(path)?;
-    sync_locked(path, force, |settings| {
+    sync_locked(path, force, false, |settings| {
         ollama::Ollama::new(settings).dimension()
     })
 }
@@ -789,9 +796,13 @@ pub fn sync(path: &std::path::Path, force: bool) -> io::Result<usize> {
 pub(crate) fn sync_locked(
     path: &std::path::Path,
     force: bool,
+    automatic: bool,
     probe: impl FnOnce(&ollama::Settings) -> io::Result<usize>,
 ) -> io::Result<usize> {
     let (config, vaults) = load(path)?;
+    if automatic && !config.auto_index {
+        return Ok(0);
+    }
     if vaults.roots().is_empty() {
         return Err(io::Error::other("Set vaults in config.toml"));
     }
@@ -901,12 +912,9 @@ impl<'a> Search<'a> {
 
     pub fn preview(&self, text: &str, index: usize) -> Option<String> {
         if self.mode == "keyword" {
-            let query = self.query.to_lowercase();
-            let find = |term| {
-                crate::vault::literal_matches(text, term, 1)
-                    .first()
-                    .copied()
-            };
+            let query = crate::text::fold(self.query);
+            let lower = crate::text::fold(text);
+            let find = |term| crate::text::matches(text, &lower, term, 1).first().copied();
             let offset = find(&query)
                 .or_else(|| query.split_whitespace().find_map(find))
                 .map_or(0, |(start, _)| start.saturating_sub(100));
@@ -1278,36 +1286,6 @@ fn bm25(text: &str) -> Value {
 fn point_id(value: &impl serde::Serialize) -> io::Result<String> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     Ok(Uuid::new_v5(&Uuid::NAMESPACE_URL, &bytes).to_string())
-}
-
-pub fn passages(text: &str) -> Vec<&str> {
-    const LENGTH: usize = 1200;
-    const OVERLAP: usize = 200;
-    let offsets: Vec<_> = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain([text.len()])
-        .collect();
-    let len = offsets.len() - 1;
-    if len == 0 {
-        return vec![""];
-    }
-    let mut output = Vec::new();
-    let mut start = 0;
-    loop {
-        let mut end = (start + LENGTH).min(len);
-        if end < len {
-            let window = &text[offsets[end - 160]..offsets[end]];
-            if let Some(index) = window.rfind([' ', '\n']) {
-                end = end - 160 + window[..index].chars().count() + 1;
-            }
-        }
-        output.push(&text[offsets[start]..offsets[end]]);
-        if end == len {
-            return output;
-        }
-        start = end - OVERLAP;
-    }
 }
 
 #[cfg(test)]

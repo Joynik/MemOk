@@ -42,6 +42,11 @@ The default `watch_mode = "auto"` watches local folders and polls network mounts
 `watch_mode = "poll"` to poll all vaults or `watch_mode = "native"` to prefer filesystem events.
 `poll_interval_seconds` defaults to 10 for vaults selected for polling.
 
+MCP reads the current configuration for each tool call. The background worker checks for changes
+about once a second while idle. It rebuilds folder watches after configuration changes. An active
+indexing run can finish with its original settings. Write access still requires starting the server
+with `--allow-write`.
+
 ### Ollama settings
 
 Set these options in the `[ollama]` table.
@@ -129,3 +134,14 @@ and Linux ARM64 and x86-64. After GitHub publishes the release, the workflow upd
 The tap job uses the `HOMEBREW_TAP_SSH_KEY` repository secret. If the release succeeds and the tap
 job fails, run **Update MemOk in Homebrew** with the published tag. The job updates only the latest
 release. Once the tap contains MemOk, install it with `brew install joynik/tap/memok`.
+
+## Performance checks
+
+Run `cargo bench --locked --bench text` for Criterion measurements of passage splitting and literal
+search. The standard test suite also checks randomly generated Unicode strings and paths.
+
+For a repeatable memory test, build with `cargo build --release --locked`. Run
+`python3 tests/memory_load.py /path/to/release/memok` on macOS or Linux. The script measures peak
+resident memory for separate 1, 10 and 50 MiB indexing runs. It uses temporary files and local HTTP
+substitutes for Ollama and Qdrant. It checks passage ordering and batch size. It does not measure
+database or model memory.

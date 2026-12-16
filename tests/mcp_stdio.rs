@@ -244,3 +244,92 @@ fn literal_search_and_recent_changes_use_the_primary_vault() {
         "secondary only"
     );
 }
+
+#[test]
+fn live_settings_change_file_destination_and_tool_list() {
+    let home = fixture();
+    let mut session = Session::connect(&home, true);
+    let path = home.path().join(".config/memok/config.toml");
+    let next = home.path().join("next");
+    fs::create_dir(&next).unwrap();
+    fs::write(next.join("a.md"), "ΟΣ").unwrap();
+    let has_index = |session: &mut Session| {
+        session.request("tools/list", json!({}))["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "search_vault")
+    };
+    assert!(!has_index(&mut session));
+    fs::write(&path,format!("vaults=[{next:?}]\nauto_index=false\n[ollama]\nurl='unused'\nmodel='test'\n[index]\nbackend='qdrant'")).unwrap();
+    assert!(has_index(&mut session));
+    for query in ["ΟΣ", "ος", "οσ"] {
+        assert!(text(&session.tool("simple_search", json!({"query":query}))).contains("a.md"));
+    }
+    text(&session.tool("append_content", json!({"filepath":"a.md","content":"!"})));
+    assert_eq!(fs::read_to_string(next.join("a.md")).unwrap(), "ΟΣ!");
+    assert_eq!(
+        fs::read_to_string(home.path().join("vault/a.md")).unwrap(),
+        "Привет мир [[b]]"
+    );
+    fs::write(&path, "vaults=[").unwrap();
+    assert_eq!(
+        session.tool("write_file", json!({"filepath":"a.md","content":"bad"}))["isError"],
+        true
+    );
+    assert_eq!(fs::read_to_string(next.join("a.md")).unwrap(), "ΟΣ!");
+    fs::write(&path, "vaults=[]").unwrap();
+    assert!(!has_index(&mut session));
+}
+
+#[test]
+fn recent_keeps_newest_then_lexical_ties() {
+    let home = fixture();
+    let vault = home.path().join("vault");
+    let now = std::time::SystemTime::now();
+    for (name, age) in [("a.md", 10), ("b.md", 10), ("z.md", 1)] {
+        fs::File::create(vault.join(name))
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(age))
+            .unwrap();
+    }
+    let mut session = Session::connect(&home, false);
+    let reply = session.tool("recent_changes", json!({"limit":2}));
+    let result = text(&reply);
+    assert!(result.find("z.md").unwrap() < result.find("a.md").unwrap());
+    assert!(!result.contains("b.md"));
+}
+
+#[test]
+fn background_worker_reloads_auto_index_without_mcp_requests() {
+    use std::time::Duration;
+    let home = fixture();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let _session = Session::connect(&home, false);
+    let path = home.path().join(".config/memok/config.toml");
+    let root = home.path().join("replacement");
+    fs::create_dir(&root).unwrap();
+    let config = format!(
+        "vaults=[{root:?}]\nauto_index=true\nwatch_mode='native'\n[ollama]\nurl='http://{}'\nmodel='test'\n[index]\nbackend='qdrant'",
+        server.server_addr()
+    );
+    fs::write(&path, &config).unwrap();
+    let request = server
+        .recv_timeout(Duration::from_secs(6))
+        .unwrap()
+        .expect("new root should trigger indexing");
+    assert_eq!(request.url(), "/api/embed");
+    fs::write(&path, config.replace("auto_index=true", "auto_index=false")).unwrap();
+    request
+        .respond(tiny_http::Response::from_string(
+            r#"{"embeddings":[[0.25,0.75]]}"#,
+        ))
+        .unwrap();
+    fs::write(root.join("change.md"), "changed").unwrap();
+    assert!(
+        server
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .is_none()
+    );
+}

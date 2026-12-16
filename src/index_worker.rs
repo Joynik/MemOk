@@ -20,23 +20,17 @@ const RESCAN: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(5);
 
 pub struct Worker {
-    wake: SyncSender<()>,
+    wake: Arc<SyncSender<()>>,
     requested: Arc<Mutex<Option<File>>>,
     path: PathBuf,
-    _watcher: Option<notify::RecommendedWatcher>,
 }
 
 impl Worker {
-    pub fn start(
-        config: Arc<index::Config>,
+    fn watch(
+        config: &index::Config,
         vaults: Arc<Vaults>,
-        path: PathBuf,
-    ) -> io::Result<Self> {
-        let (wake, pending) = mpsc::sync_channel(1);
-        let requested = Arc::new(Mutex::new(None));
-        let requests = Arc::clone(&requested);
-        let worker_path = path.clone();
-        let automatic = config.auto_index;
+        wake: std::sync::Weak<SyncSender<()>>,
+    ) -> (Option<notify::RecommendedWatcher>, Duration) {
         let mut rescan = RESCAN;
         let polled = |root: &Path| {
             config.watch_mode == index::WatchMode::Poll
@@ -47,8 +41,8 @@ impl Worker {
         if !polled_roots.is_empty() {
             rescan = Duration::from_secs(config.poll_interval_seconds.max(1));
         }
-        let watcher = if automatic && !native_roots.is_empty() {
-            let events = wake.clone();
+        let watcher = if !native_roots.is_empty() {
+            let events = wake;
             let watch_vaults = Arc::clone(&vaults);
             let watcher =
                 notify::recommended_watcher(move |event: notify::Result<Event>| match event {
@@ -60,7 +54,9 @@ impl Worker {
                             .all(|path| !watch_vaults.should_rescan(path))
                             && !event.need_rescan() => {}
                     _ => {
-                        let _ = events.try_send(());
+                        if let Some(events) = events.upgrade() {
+                            let _ = events.try_send(());
+                        }
                     }
                 });
             match watcher {
@@ -87,44 +83,83 @@ impl Worker {
         } else {
             None
         };
-        if automatic {
-            let _ = wake.try_send(());
-        }
+        (watcher, rescan)
+    }
+
+    pub fn start(path: PathBuf) -> io::Result<Self> {
+        let (wake, pending) = mpsc::sync_channel(1);
+        let wake = Arc::new(wake);
+        let events = Arc::downgrade(&wake);
+        let requested = Arc::new(Mutex::new(None));
+        let requests = Arc::clone(&requested);
+        let worker_path = path.clone();
         thread::Builder::new()
             .name("memok-index".into())
             .spawn(move || {
                 let path = worker_path;
                 let mut retry = Duration::from_secs(2);
-                let mut wait = rescan;
+                let mut rescan = RESCAN;
+                let mut wait = Duration::ZERO;
+                let mut automatic = false;
+                let mut previous = None;
+                let mut watcher = None;
                 #[cfg(target_os = "macos")]
-                let mut notice = automatic.then_some(None);
+                let mut notice = Some(None);
                 loop {
-                    if automatic {
-                        match pending.recv_timeout(wait) {
-                            Err(RecvTimeoutError::Disconnected) => break,
-                            Err(RecvTimeoutError::Timeout) => {}
-                            Ok(()) => {
-                                let deadline = Instant::now() + DEBOUNCE;
-                                while requests.lock().expect("index request mutex").is_none() {
-                                    match pending.recv_timeout(
-                                        deadline.saturating_duration_since(Instant::now()),
-                                    ) {
-                                        Ok(()) if Instant::now() < deadline => continue,
-                                        Err(RecvTimeoutError::Disconnected) => return,
-                                        _ => break,
-                                    }
-                                }
+                    // Re-read after every wake, including atomic config replacements.
+                    let started = Instant::now();
+                    let signalled = match pending.recv_timeout(wait.min(Duration::from_secs(1))) {
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => false,
+                        Ok(()) => true,
+                    };
+                    wait = wait.saturating_sub(started.elapsed());
+                    let text = fs::read_to_string(&path).ok();
+                    if text != previous {
+                        previous = text;
+                        watcher.take();
+                        automatic = false;
+                        if let Some((roots, Some(config))) = previous
+                            .as_deref()
+                            .and_then(|s| crate::mcp::parse_settings(s).ok())
+                            && config.auto_index
+                            && !roots.roots().is_empty()
+                        {
+                            automatic = true;
+                            (watcher, rescan) =
+                                Self::watch(&config, Arc::new(roots), events.clone());
+                            wait = Duration::ZERO;
+                        }
+                    }
+                    if !automatic {
+                        wait = RESCAN;
+                    }
+                    if !signalled && !wait.is_zero() {
+                        continue;
+                    }
+                    if signalled && automatic {
+                        let deadline = Instant::now() + DEBOUNCE;
+                        while requests.lock().expect("index request mutex").is_none() {
+                            match pending
+                                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            {
+                                Ok(()) if Instant::now() < deadline => continue,
+                                Err(RecvTimeoutError::Disconnected) => return,
+                                _ => break,
                             }
                         }
-                    } else if pending.recv().is_err() {
-                        break;
                     }
                     let reservation = requests.lock().expect("index request mutex").take();
+                    if !automatic && reservation.is_none() {
+                        continue;
+                    }
+                    let background = reservation.is_none();
                     let lock = reservation.map_or_else(|| index::lock(&path), Ok);
                     let result = lock.and_then(|_lock| {
-                        index::sync_locked(&path, false, |settings| {
+                        index::sync_locked(&path, false, background, |settings| {
                             #[cfg(target_os = "macos")]
-                            if let Some(cancel) = &mut notice
+                            if background
+                                && let Some(cancel) = &mut notice
                                 && cancel.is_none()
                             {
                                 *cancel =
@@ -170,7 +205,6 @@ impl Worker {
             wake,
             requested,
             path,
-            _watcher: watcher,
         })
     }
 

@@ -12,6 +12,7 @@ mod release;
 mod runtime;
 mod search_metrics;
 mod setup;
+mod text;
 mod vault;
 
 use std::fs::{self, OpenOptions};
@@ -134,8 +135,7 @@ fn run() -> io::Result<()> {
         [command, rest @ ..]
             if command == "run" && (rest.is_empty() || rest == ["--allow-write"]) =>
         {
-            let vaults = toml::from_str(&fs::read_to_string(&path)?).map_err(io::Error::other)?;
-            mcp::serve(std::sync::Arc::new(vaults), !rest.is_empty(), &path)?;
+            mcp::serve(!rest.is_empty(), &path)?;
         }
         [command] if command == "dashboard" => runtime::dashboard_start(&path, true, false)?,
         [command, action] if command == "dashboard" && action == "--no-open" => {
