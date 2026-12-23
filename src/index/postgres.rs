@@ -206,15 +206,6 @@ impl Store {
                     return Ok(());
                 }
                 let parts = passages(body);
-                let vectors = ollama.embed_passages(&parts)?;
-                if vectors
-                    .iter()
-                    .any(|vector| vector.len() != dimension as usize)
-                {
-                    return Err(io::Error::other(
-                        "Ollama changed vector dimension during indexing",
-                    ));
-                }
                 let mut tx = self.client.transaction().map_err(db)?;
                 tx.execute(
                     &schema_sql(
@@ -239,20 +230,32 @@ impl Store {
                 let statement = tx.prepare(&schema_sql(&self.schema, "INSERT INTO {schema}.passages(vault,path,position,body,embedding,lexemes)
                     VALUES ($1,$2,$3,$4,$5::text::vector,setweight(to_tsvector($6::text::regconfig,$4),'A')
                         || setweight(to_tsvector('simple',$4),'B'))")).map_err(db)?;
-                for (position, (part, vector)) in parts.iter().zip(&vectors).enumerate() {
-                    let position = i32::try_from(position).map_err(io::Error::other)?;
-                    tx.execute(
-                        &statement,
-                        &[
-                            &vault,
-                            &path,
-                            &position,
-                            part,
-                            &vector_literal(vector),
-                            &self.language,
-                        ],
-                    )
-                    .map_err(db)?;
+                for (start, batch) in parts.chunks(super::PASSAGE_BATCH).enumerate() {
+                    let vectors = ollama.embed_passages(batch)?;
+                    if vectors
+                        .iter()
+                        .any(|vector| vector.len() != dimension as usize)
+                    {
+                        return Err(io::Error::other(
+                            "Ollama changed vector dimension during indexing",
+                        ));
+                    }
+                    for (offset, (part, vector)) in batch.iter().zip(&vectors).enumerate() {
+                        let position = start * super::PASSAGE_BATCH + offset;
+                        let position = i32::try_from(position).map_err(io::Error::other)?;
+                        tx.execute(
+                            &statement,
+                            &[
+                                &vault,
+                                &path,
+                                &position,
+                                part,
+                                &vector_literal(vector),
+                                &self.language,
+                            ],
+                        )
+                        .map_err(db)?;
+                    }
                 }
                 tx.commit().map_err(db)?;
                 *changed += 1;

@@ -3,17 +3,8 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-pub(crate) fn parse_settings(text: &str) -> io::Result<(Vaults, Option<index::Config>)> {
-    let raw: toml::Table = toml::from_str(text).map_err(io::Error::other)?;
-    let config = raw
-        .contains_key("index")
-        .then(|| toml::from_str(text).map_err(io::Error::other))
-        .transpose()?;
-    Ok((toml::from_str(text).map_err(io::Error::other)?, config))
-}
-
 fn settings(path: &Path) -> io::Result<(Vaults, Option<index::Config>)> {
-    parse_settings(&std::fs::read_to_string(path)?)
+    crate::config::parse(&std::fs::read_to_string(path)?)
 }
 
 pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {

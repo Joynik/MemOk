@@ -1,7 +1,7 @@
 use crate::{
     DEFAULT_CONFIG,
     clients::{self, Client},
-    index, ollama, pg_index,
+    index, ollama,
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -192,7 +192,7 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
     if check {
         let dimension = ollama::Ollama::new(&settings.ollama).dimension()?;
         if settings.index.backend == "postgres" {
-            let (_, extension, _) = pg_index::Store::connect(&settings.index)?.versions()?;
+            let (_, extension, _) = index::postgres::Store::connect(&settings.index)?.versions()?;
             if extension.is_none() {
                 println!(
                     "PostgreSQL is reachable. Enable the vector extension before indexing if the MemOk role cannot install it."

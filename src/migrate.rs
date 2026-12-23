@@ -1,4 +1,4 @@
-use crate::{index, ollama, pg_index, vault::Vaults};
+use crate::{index, ollama};
 use std::{
     fs,
     io::{self, IsTerminal, Write},
@@ -60,31 +60,30 @@ impl<'a> Options<'a> {
 }
 
 pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
-    apply(path, Options::parse(args)?, false)
+    apply(path, Options::parse(args)?, None)
 }
 
-pub fn rebuild(path: &Path) -> io::Result<()> {
+pub fn rebuild(path: &Path, lock: &fs::File) -> io::Result<()> {
     apply(
         path,
         Options {
             yes: true,
             ..Options::default()
         },
-        true,
+        Some(lock),
     )
 }
 
-fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
+fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> io::Result<()> {
     let original = fs::read_to_string(path)?;
-    let current: index::Config = toml::from_str(&original).map_err(io::Error::other)?;
-    let vaults: Vaults = toml::from_str(&original).map_err(io::Error::other)?;
+    let (current, vaults) = crate::config::indexed(&original)?;
     if vaults.roots().is_empty() {
         return Err(io::Error::other("Set vaults in config.toml"));
     }
 
     let model = options.model.unwrap_or(&current.ollama.model);
     let backend = options.backend.unwrap_or(&current.index.backend);
-    if !rebuild && model == current.ollama.model && backend == current.index.backend {
+    if reservation.is_none() && model == current.ollama.model && backend == current.index.backend {
         return Err(io::Error::other(
             "The selected index backend and embedding model are already active",
         ));
@@ -133,7 +132,11 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
         }
     }
 
-    let _lock = index::lock(path)?;
+    let _lock = if reservation.is_none() {
+        Some(index::lock(path)?)
+    } else {
+        None
+    };
     if fs::read_to_string(path)? != original {
         return Err(io::Error::other(
             "Configuration changed. Run migration again.",
@@ -157,7 +160,7 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
                 (count, store.note_count()?)
             }
             "postgres" => {
-                let mut store = pg_index::Store::connect(&config.index)?;
+                let mut store = index::postgres::Store::connect(&config.index)?;
                 let count = store
                     .sync(&vaults, &config.ollama, true, dimension)?
                     .complete()?;
@@ -201,7 +204,7 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
                 "qdrant" => {
                     index::Qdrant::connect(&config.index).and_then(|store| store.drop_collection())
                 }
-                "postgres" => pg_index::Store::connect(&config.index)
+                "postgres" => index::postgres::Store::connect(&config.index)
                     .and_then(|mut store| store.drop_schema()),
                 _ => unreachable!("validated backend"),
             };
@@ -228,7 +231,7 @@ fn apply(path: &Path, options: Options<'_>, rebuild: bool) -> io::Result<()> {
 fn ensure_available(config: &index::Config) -> io::Result<()> {
     let exists = match config.index.backend.as_str() {
         "qdrant" => index::Qdrant::connect(&config.index)?.exists()?,
-        "postgres" => pg_index::Store::connect(&config.index)?.exists()?,
+        "postgres" => index::postgres::Store::connect(&config.index)?.exists()?,
         _ => return Err(io::Error::other("Unknown index backend")),
     };
     if exists {

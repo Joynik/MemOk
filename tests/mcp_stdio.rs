@@ -333,3 +333,63 @@ fn background_worker_reloads_auto_index_without_mcp_requests() {
             .is_none()
     );
 }
+
+#[test]
+fn adding_a_vault_cannot_redirect_an_existing_relative_write() {
+    let home = fixture();
+    let primary = home.path().join("vault");
+    let other = home.path().join("Private");
+    fs::create_dir(primary.join("Private")).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(primary.join("Private/a.md"), "work draft").unwrap();
+    fs::write(other.join("a.md"), "personal").unwrap();
+    let mut client = Session::connect(&home, true);
+    let result = client.tool("simple_search", json!({"query":"work draft"}));
+    let path = text(&result).split("**").nth(1).unwrap();
+    fs::write(
+        home.path().join(".config/memok/config.toml"),
+        format!("vaults=[{primary:?},{other:?}]"),
+    )
+    .unwrap();
+    for tool in ["append_content", "write_file"] {
+        assert_eq!(
+            client.tool(tool, json!({"filepath":path,"content":"changed"}))["isError"],
+            true
+        );
+    }
+    assert_eq!(fs::read_to_string(other.join("a.md")).unwrap(), "personal");
+    assert_eq!(
+        fs::read_to_string(primary.join("Private/a.md")).unwrap(),
+        "work draft"
+    );
+}
+
+#[test]
+fn same_named_vaults_return_distinct_reusable_paths() {
+    let home = fixture();
+    let a = home.path().join("vault");
+    let b = home.path().join("other/vault");
+    fs::create_dir_all(&b).unwrap();
+    fs::write(b.join("a.md"), "other").unwrap();
+    let config = home.path().join(".config/memok/config.toml");
+    fs::write(&config, format!("vaults=[{a:?},{b:?}]")).unwrap();
+    let mut session = Session::connect(&home, true);
+    let result = session.tool("simple_search", json!({"query":"Привет мир"}));
+    let path = text(&result).split("**").nth(1).unwrap();
+    fs::write(&config, format!("vaults=[{b:?},{a:?}]")).unwrap();
+    assert_eq!(
+        text(&session.tool("get_file", json!({"filepath":path}))),
+        "Привет мир [[b]]"
+    );
+    text(&session.tool("append_content", json!({"filepath":path,"content":"!"})));
+    assert_eq!(
+        fs::read_to_string(a.join("a.md")).unwrap(),
+        "Привет мир [[b]]!"
+    );
+    assert_eq!(fs::read_to_string(b.join("a.md")).unwrap(), "other");
+    fs::write(&config, format!("vaults=[{b:?}]")).unwrap();
+    assert_eq!(
+        session.tool("write_file", json!({"filepath":path,"content":"x"}))["isError"],
+        true
+    );
+}

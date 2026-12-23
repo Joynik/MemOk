@@ -166,3 +166,88 @@ fn dashboard_validates_host_origin_and_mutation_token() {
         "dashboard should reuse its recent inventory"
     );
 }
+
+#[test]
+fn dashboard_reserves_index_before_accepting() {
+    check_inventory(true);
+}
+#[test]
+fn dashboard_refreshes_after_external_indexing() {
+    check_inventory(false);
+}
+fn check_inventory(check_lock: bool) {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/memok");
+    let vault = home.path().join("vault");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&vault).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "vaults=[{vault:?}]\n[ollama]\nurl='unused'\nmodel='test'\n[index]\nbackend='qdrant'"
+        ),
+    )
+    .unwrap();
+    let mut process = Dashboard(
+        Command::new(env!("CARGO_BIN_EXE_memok"))
+            .env("HOME", home.path())
+            .args(["dashboard", "serve", "0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(process.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let base = line.trim().strip_prefix("Dashboard running at ").unwrap();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let html = agent
+        .get(base)
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    let token = html
+        .split_once("name=\"memok-token\" content=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let stats = || -> Value {
+        agent
+            .get(format!("{base}/api/stats"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    assert_eq!(stats()["vault_file_count"], 0);
+    if check_lock {
+        std::fs::remove_file(dir.join("index.lock")).unwrap();
+        std::fs::create_dir(dir.join("index.lock")).unwrap();
+        for route in ["reindex", "reindex/full"] {
+            let status = agent
+                .post(format!("{base}/api/{route}"))
+                .header("Authorization", format!("Bearer {token}"))
+                .send_empty()
+                .unwrap()
+                .status();
+            assert!(status.is_server_error(), "{status}");
+        }
+        return;
+    }
+    std::fs::write(vault.join("a.md"), "new").unwrap();
+    std::fs::write(
+        dir.join("index-state.json"),
+        r#"{"status":"ready","updated_at":"2026-12-07T12:00:00Z"}"#,
+    )
+    .unwrap();
+    assert_eq!(stats()["vault_file_count"], 1);
+}

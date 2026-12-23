@@ -1,4 +1,5 @@
 mod clients;
+mod config;
 mod dashboard;
 mod index;
 mod index_worker;
@@ -7,7 +8,6 @@ mod menu;
 mod migrate;
 mod ollama;
 mod open_note;
-mod pg_index;
 mod release;
 mod runtime;
 mod search_metrics;
@@ -183,13 +183,19 @@ fn run() -> io::Result<()> {
             println!("Indexed {count} notes");
         }
         [command] if command == "status" => {
+            let text = fs::read_to_string(&path)?;
             #[derive(serde::Deserialize)]
-            struct Config {
+            struct Status {
+                #[serde(flatten)]
+                vaults: vault::Vaults,
                 ollama: ollama::Settings,
             }
-            let text = fs::read_to_string(&path)?;
-            let config: Config = toml::from_str(&text).map_err(io::Error::other)?;
-            let vaults: vault::Vaults = toml::from_str(&text).map_err(io::Error::other)?;
+            let table: toml::Table = toml::from_str(&text).map_err(io::Error::other)?;
+            let config = table.clone().try_into::<index::Config>().ok();
+            let Status {
+                vaults,
+                ollama: settings,
+            } = table.try_into().map_err(io::Error::other)?;
             for root in vaults.roots() {
                 println!(
                     "Vault: {} ({})",
@@ -202,8 +208,8 @@ fn run() -> io::Result<()> {
                 );
             }
             println!("{}", index_worker::State::report(&path)?);
-            if let Ok(settings) = toml::from_str::<index::Config>(&text) {
-                match index::inventory(&settings, &vaults) {
+            if let Some(settings) = &config {
+                match index::inventory(settings, &vaults) {
                     Ok(notes) => {
                         println!("{}: {} notes indexed", settings.index.backend, notes.len())
                     }
@@ -215,10 +221,10 @@ fn run() -> io::Result<()> {
             } else {
                 println!("Dashboard: stopped");
             }
-            let dimension = ollama::Ollama::new(&config.ollama).dimension()?;
+            let dimension = ollama::Ollama::new(&settings).dimension()?;
             println!(
                 "Ollama model {} returned {dimension} dimensions",
-                config.ollama.model
+                settings.model
             );
         }
         [command, action] if command == "config" && action == "path" => {

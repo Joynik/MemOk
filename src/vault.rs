@@ -28,6 +28,29 @@ impl Vaults {
         &self.vaults
     }
 
+    pub fn canonical_roots(&self) -> BTreeSet<PathBuf> {
+        self.roots()
+            .iter()
+            .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
+            .collect()
+    }
+
+    pub(crate) fn identifier(root: &Path) -> String {
+        format!(
+            "@{}",
+            uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_URL,
+                root.as_os_str().as_encoded_bytes()
+            )
+        )
+    }
+
+    fn duplicate_name(&self, root: &Path) -> bool {
+        self.roots()
+            .iter()
+            .any(|other| other != root && other.file_name() == root.file_name())
+    }
+
     pub fn should_rescan(&self, path: &Path) -> bool {
         self.vaults.iter().any(|root| {
             let canonical = root.canonicalize();
@@ -82,6 +105,17 @@ impl Vaults {
                 "Expected a path inside a vault",
             ));
         }
+        if let Some(Component::Normal(name)) = path.components().next()
+            && let Some(id) = name.to_str().and_then(|name| name.strip_prefix('@'))
+            && uuid::Uuid::parse_str(id).is_ok()
+        {
+            let root = self
+                .roots()
+                .iter()
+                .find(|root| name == Self::identifier(root).as_str())
+                .ok_or_else(|| io::Error::other("Unknown vault identifier"))?;
+            return Ok((root, path.components().skip(1).collect()));
+        }
         if self.vaults.len() > 1
             && let Some(Component::Normal(name)) = path.components().next()
         {
@@ -99,8 +133,39 @@ impl Vaults {
         Ok((default, path.into()))
     }
 
+    fn resolve_write(&self, filepath: &str) -> io::Result<(&Path, PathBuf)> {
+        let (root, path) = self.resolve(filepath)?;
+        // A former single-vault path can now look like a vault-qualified path.
+        if self.roots().len() > 1
+            && let Some(Component::Normal(first)) = Path::new(filepath).components().next()
+            && Some(first) == root.file_name()
+        {
+            let primary = Dir::open_ambient_dir(&self.roots()[0], ambient_authority())?;
+            match primary.symlink_metadata(first) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "Ambiguous write. Use {}/{} for the selected vault or {}/{} for the primary vault",
+                        Self::identifier(root),
+                        path.display(),
+                        Self::identifier(&self.roots()[0]),
+                        filepath
+                    )));
+                }
+            }
+        }
+        Ok((root, path))
+    }
+
     pub fn label(&self, root: &Path, path: &Path) -> String {
         if self.vaults.len() > 1 {
+            if self.duplicate_name(root) {
+                return Path::new(&Self::identifier(root))
+                    .join(path)
+                    .display()
+                    .to_string();
+            }
             Path::new(root.file_name().unwrap_or_default())
                 .join(path)
                 .display()
@@ -222,7 +287,7 @@ impl Vaults {
             }
             "write_file" | "append_content" => {
                 let filepath = filepath()?;
-                let (root, path) = self.resolve(filepath)?;
+                let (root, path) = self.resolve_write(filepath)?;
                 let directory = Dir::open_ambient_dir(root, ambient_authority())?;
                 let content = string(args, "content")?;
                 let append = name == "append_content";

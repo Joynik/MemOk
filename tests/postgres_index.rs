@@ -446,3 +446,66 @@ fn migration_preserves_previous_index_until_verified() {
         "the previous Qdrant index must remain readable"
     );
 }
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database with pgvector and a live Ollama model"]
+fn postgres_rolls_back_a_late_passage_failure_and_retries_in_order() {
+    let dsn = std::env::var("MEMOK_TEST_POSTGRES_URL").unwrap();
+    let url =
+        std::env::var("MEMOK_TEST_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
+    let model =
+        std::env::var("MEMOK_TEST_OLLAMA_MODEL").unwrap_or_else(|_| "all-minilm:latest".into());
+    let mut db = Client::connect(&dsn, NoTls).unwrap();
+    let schema = format!("memok_batch_{}", uuid::Uuid::new_v4().simple());
+    let home = tempfile::tempdir().unwrap();
+    let vault = home.path().join("notes");
+    let config = home.path().join(".config/memok");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir(&vault).unwrap();
+    let note = vault.join("sample.md");
+    fs::write(&note, "initial").unwrap();
+    fs::write(config.join("config.toml"),format!(
+        "vaults=[{vault:?}]\nauto_index=false\n[ollama]\nurl={url:?}\nmodel={model:?}\n[index]\nbackend='postgres'\npostgres_url={dsn:?}\npostgres_schema='{schema}'"
+    )).unwrap();
+    run(home.path(), "reindex", None);
+    db.batch_execute(&format!(
+        "ALTER TABLE {schema}.passages ADD CONSTRAINT test_late_failure CHECK (position < 64)"
+    ))
+    .unwrap();
+    let large = "tomato garden ".repeat(5200) + "final marker";
+    fs::write(&note, &large).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_memok"))
+        .env("HOME", home.path())
+        .arg("reindex")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("test_late_failure"), "{error}");
+    let row=db.query_one(&format!("SELECT n.body, p.body FROM {schema}.notes n JOIN {schema}.passages p USING(vault,path)"),&[]).unwrap();
+    assert_eq!(row.get::<_, String>(0), "initial");
+    assert_eq!(row.get::<_, String>(1), "initial");
+    db.batch_execute(&format!(
+        "ALTER TABLE {schema}.passages DROP CONSTRAINT test_late_failure"
+    ))
+    .unwrap();
+    run(home.path(), "reindex", None);
+    let rows = db
+        .query(
+            &format!("SELECT position, body FROM {schema}.passages ORDER BY position"),
+            &[],
+        )
+        .unwrap();
+    assert!(rows.len() > 64);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.get::<_, i32>(0), i as i32);
+    }
+    assert!(
+        rows.last()
+            .unwrap()
+            .get::<_, String>(1)
+            .ends_with("final marker")
+    );
+    db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .unwrap();
+}

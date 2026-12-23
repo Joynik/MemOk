@@ -1,4 +1,4 @@
-use crate::{index, migrate, pg_index, vault::Vaults};
+use crate::{index, migrate, vault::Vaults};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -7,10 +7,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -33,15 +30,20 @@ struct DashboardSettings {
     port: u16,
 }
 
+#[derive(PartialEq)]
+struct InventoryKey {
+    config: Option<SystemTime>,
+    state: Option<SystemTime>,
+}
+
 struct Dashboard {
     path: PathBuf,
     token: String,
     instance: Uuid,
     port: u16,
-    pending: Arc<AtomicBool>,
     ollama: Mutex<Option<Child>>,
     http: ureq::Agent,
-    inventory: Mutex<Option<(Option<SystemTime>, Instant, Value)>>,
+    inventory: Arc<Mutex<Option<(InventoryKey, Instant, Value)>>>,
 }
 
 pub fn serve(path: &Path, port: Option<u16>) -> io::Result<()> {
@@ -61,9 +63,8 @@ pub fn serve(path: &Path, port: Option<u16>) -> io::Result<()> {
         token: Uuid::new_v4().simple().to_string(),
         instance: Uuid::new_v4(),
         port: address.port(),
-        pending: Arc::new(AtomicBool::new(false)),
         ollama: Mutex::new(None),
-        inventory: Mutex::new(None),
+        inventory: Arc::new(Mutex::new(None)),
         http: ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
@@ -151,8 +152,7 @@ impl Dashboard {
     }
 
     fn busy(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
-            || index::lock(&self.path).is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        index::lock(&self.path).is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
     }
 
     fn get(&self, path: &str, query: &str) -> Reply {
@@ -271,27 +271,31 @@ impl Dashboard {
                 if vaults.roots().is_empty() {
                     return reply(400, json!({"ok":false,"message":"No vault configured"}));
                 }
-                if self.busy() || self.pending.swap(true, Ordering::AcqRel) {
-                    return reply(409, json!({"ok":false,"message":"Reindex already running"}));
-                }
+                let lock = match index::lock(&self.path) {
+                    Ok(lock) => lock,
+                    Err(error) => return operation_error(error),
+                };
                 let full = path.ends_with("/full");
                 let path = self.path.clone();
-                let pending = Arc::clone(&self.pending);
+                let inventory = Arc::clone(&self.inventory);
                 let task = thread::Builder::new()
                     .name("memok-dashboard-index".into())
                     .spawn(move || {
                         let result = if full {
-                            migrate::rebuild(&path)
+                            migrate::rebuild(&path, &lock)
                         } else {
-                            index::sync(&path, false).map(|_| ())
+                            index::sync_locked(&path, false, false, |settings| {
+                                crate::ollama::Ollama::new(settings).dimension()
+                            })
+                            .map(|_| ())
                         };
                         if let Err(error) = result {
                             eprintln!("memok: dashboard reindex failed: {error}");
                         }
-                        pending.store(false, Ordering::Release);
+                        inventory.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        drop(lock);
                     });
                 if let Err(error) = task {
-                    self.pending.store(false, Ordering::Release);
                     return operation_error(error);
                 }
                 reply(202, json!({"ok":true,"message":"started"}))
@@ -334,8 +338,8 @@ impl Dashboard {
                 );
         }
         if pg
-            && let Ok((version, vector, bytes)) =
-                pg_index::Store::connect(&config.index).and_then(|mut store| store.versions())
+            && let Ok((version, vector, bytes)) = index::postgres::Store::connect(&config.index)
+                .and_then(|mut store| store.versions())
         {
             stats["pg_version"] = json!(version);
             stats["pgvector_version"] = json!(vector.unwrap_or_else(|| "—".into()));
@@ -357,13 +361,16 @@ impl Dashboard {
     }
     fn inventory_stats(&self, config: &index::Config, vaults: &Vaults) -> Value {
         let modified = |path: &Path| fs::metadata(path).and_then(|data| data.modified()).ok();
-        let config_modified = modified(&self.path);
+        let current = InventoryKey {
+            config: modified(&self.path),
+            state: modified(&self.path.with_file_name("index-state.json")),
+        };
         let mut snapshot = self
             .inventory
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some((key, updated, data)) = snapshot.as_ref()
-            && *key == config_modified
+            && *key == current
             && updated.elapsed() < Duration::from_secs(60)
         {
             return data.clone();
@@ -377,9 +384,7 @@ impl Dashboard {
         match index::inventory(config, vaults) {
             Ok(mut notes) => {
                 stats["db_ok"] = json!(true);
-                notes.sort_by(|left, right| right.indexed_at.cmp(&left.indexed_at));
                 stats["indexed_count"] = json!(notes.len());
-                stats["last_indexed"] = json!(notes.first().map(|note| &note.indexed_at));
                 if let Ok(paths) = paths {
                     let indexed = notes
                         .iter()
@@ -399,12 +404,13 @@ impl Dashboard {
                     );
                     stats["orphaned_embeddings"] = json!(notes.len() - indexed);
                 }
-                notes.truncate(20);
+                retain_recent(&mut notes);
+                stats["last_indexed"] = json!(notes.first().map(|note| &note.indexed_at));
                 stats["recent_notes"] = json!(notes);
             }
             Err(error) => stats["db_error"] = json!(error.to_string()),
         }
-        *snapshot = Some((config_modified, Instant::now(), stats.clone()));
+        *snapshot = Some((current, Instant::now(), stats.clone()));
         stats
     }
 }
@@ -427,4 +433,34 @@ fn local_ollama(url: &str) -> bool {
     };
     let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "80"));
     matches!(host, "127.0.0.1" | "localhost" | "[::1]") && port.parse::<u16>().is_ok()
+}
+
+fn retain_recent(notes: &mut Vec<index::IndexedNote>) {
+    const LIMIT: usize = 20;
+    let newest = |a: &index::IndexedNote, b: &index::IndexedNote| {
+        b.indexed_at
+            .cmp(&a.indexed_at)
+            .then_with(|| a.vault.cmp(&b.vault))
+            .then_with(|| a.path.cmp(&b.path))
+    };
+    if notes.len() > LIMIT {
+        notes.select_nth_unstable_by(LIMIT, newest);
+        notes.truncate(LIMIT);
+    }
+    notes.sort_unstable_by(newest);
+}
+
+#[test]
+fn dashboard_returns_twenty_newest_in_order() {
+    let mut notes = (0..45)
+        .map(|i| index::IndexedNote {
+            vault: "v".into(),
+            path: format!("{i}.md"),
+            indexed_at: format!("2026-01-01T00:00:{i:02}Z"),
+        })
+        .collect();
+    retain_recent(&mut notes);
+    assert_eq!(notes.len(), 20);
+    assert_eq!(notes[0].path, "44.md");
+    assert_eq!(notes[19].path, "25.md");
 }

@@ -121,7 +121,7 @@ impl Worker {
                         automatic = false;
                         if let Some((roots, Some(config))) = previous
                             .as_deref()
-                            .and_then(|s| crate::mcp::parse_settings(s).ok())
+                            .and_then(|s| crate::config::parse(s).ok())
                             && config.auto_index
                             && !roots.roots().is_empty()
                         {

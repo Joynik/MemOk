@@ -23,6 +23,16 @@ Add `--allow-write` to grant a client permission to edit notes. For manual regis
 `memok run` for read-only access or `memok run --allow-write` for editing. Restart the client after
 you change its registration. Use `memok disconnect CLIENT` to remove that registration.
 
+### Use several vaults
+
+Use the path returned by MemOk for file operations. When vault names match, MemOk assigns each
+configured path an `@UUID` prefix. In indexed search results, copy the **MCP path** below the title.
+Reordering vaults keeps these identifiers. Moving a vault changes its identifier. Reindex after
+changing the vault list to refresh stored paths.
+
+If a vault name also names a folder in the primary vault, a write can have two destinations. MemOk
+rejects the write and shows both explicit paths. Check the destination before retrying.
+
 ## Configure search and indexing
 
 Run `memok reindex` for a full reindex once the configured database and Ollama are running. MCP
@@ -33,9 +43,11 @@ running, the command reports that immediately. Use `list_indexed_notes` to inspe
 Use `search_vault` for keyword, semantic, or hybrid search. Keyword search uses the index's text
 search and can work while Ollama is unavailable. Semantic search uses the configured Ollama
 embedding model. Hybrid search combines both methods. Pass `graph_expand = true` through MCP to
-include linked notes. Both `graph_expand` and `get_note_connections` use indexed content. Changes to
-wikilinks appear after indexing. Use `simple_search` to look for literal text in the primary vault.
-`recent_changes` also uses the primary vault, which is the first configured vault.
+include linked notes. The `vault` filter also applies to these notes. Use an absolute vault path or
+its `@UUID` to select one of several same-named vaults. Both `graph_expand` and
+`get_note_connections` use indexed content. Changes to wikilinks appear after indexing. Use
+`simple_search` to look for literal text in the primary vault. `recent_changes` also uses the
+primary vault, which is the first configured vault.
 
 MemOk batches rapid file changes while MCP runs. Set `auto_index = false` to index only on request.
 The default `watch_mode = "auto"` watches local folders and polls network mounts. Use

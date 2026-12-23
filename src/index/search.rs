@@ -1,0 +1,290 @@
+use super::{
+    Config, Qdrant,
+    graph::{GraphNotes, expand_links, graph_notes},
+    passages,
+};
+use crate::{ollama, vault::Vaults};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+#[derive(Clone)]
+pub struct Search<'a> {
+    pub query: &'a str,
+    pub mode: &'a str,
+    pub limit: usize,
+    pub minimum: f64,
+    pub roots: Vec<String>,
+    vault_filter: &'a str,
+    expand: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct Hit {
+    pub vault: String,
+    pub path: String,
+    #[serde(rename = "content")]
+    pub preview: String,
+    #[serde(rename = "similarity")]
+    pub score: f64,
+}
+
+impl<'a> Search<'a> {
+    pub fn parse(vaults: &Vaults, args: &'a Value) -> io::Result<Self> {
+        let query = args["query"].as_str().unwrap_or_default().trim();
+        if query.is_empty() {
+            return Err(io::Error::other("Please provide a search query"));
+        }
+        let limit = args["limit"].as_i64().unwrap_or(5).clamp(1, 20) as usize;
+        let mode = args["mode"].as_str().unwrap_or("hybrid");
+        let minimum = args["min_similarity"]
+            .as_f64()
+            .unwrap_or_default()
+            .clamp(0., 1.);
+        let vault_filter = args["vault"].as_str().unwrap_or_default().trim();
+        let roots: Vec<_> = vaults
+            .roots()
+            .iter()
+            .filter_map(|root| {
+                let canonical = root.canonicalize().ok()?;
+                (vault_filter.is_empty()
+                    || (vault_filter.starts_with('@') && Vaults::identifier(root) == vault_filter)
+                    || root.to_str() == Some(vault_filter)
+                    || canonical.to_str() == Some(vault_filter)
+                    || root.file_name().and_then(|name| name.to_str()) == Some(vault_filter))
+                .then(|| canonical.to_string_lossy().into_owned())
+            })
+            .collect();
+        let mode = match mode {
+            "semantic" | "keyword" => mode,
+            _ => "hybrid",
+        };
+        Ok(Self {
+            query,
+            mode,
+            limit,
+            minimum,
+            roots,
+            vault_filter,
+            expand: args["graph_expand"] == true,
+        })
+    }
+
+    pub fn no_vaults(&self) -> String {
+        if self.vault_filter.is_empty() {
+            "No vaults configured".into()
+        } else {
+            format!("No vault matching '{}' found", self.vault_filter)
+        }
+    }
+
+    pub fn preview(&self, text: &str, index: usize) -> Option<String> {
+        if self.mode == "keyword" {
+            let query = crate::text::fold(self.query);
+            let lower = crate::text::fold(text);
+            let find = |term| crate::text::matches(text, &lower, term, 1).first().copied();
+            let offset = find(&query)
+                .or_else(|| query.split_whitespace().find_map(find))
+                .map_or(0, |(start, _)| start.saturating_sub(100));
+            return Some(text.chars().skip(offset).take(600).collect());
+        }
+        let parts = passages(text);
+        parts.get(index)?;
+        let first = parts[index.saturating_sub(1)];
+        let last = parts[(index + 1).min(parts.len() - 1)];
+        let start = first.as_ptr() as usize - text.as_ptr() as usize;
+        let end = last.as_ptr() as usize - text.as_ptr() as usize + last.len();
+        Some(text[start..end].into())
+    }
+
+    fn render(&self, hits: Vec<Hit>, mut notes: GraphNotes, multiple_vaults: bool) -> String {
+        let mut sources = Vec::new();
+        let mut parts = Vec::new();
+        for hit in hits {
+            let mut heading = format!("**{}**", hit.path);
+            if multiple_vaults
+                && hit.path.starts_with('@')
+                && let Some((prefix, relative)) = hit.path.split_once('/')
+                && uuid::Uuid::parse_str(&prefix[1..]).is_ok()
+                && let Some(name) = std::path::Path::new(&hit.vault).file_name()
+            {
+                heading = format!(
+                    "**{}/{relative}**\nMCP path: `{}`",
+                    name.to_string_lossy(),
+                    hit.path
+                );
+            }
+            parts.push(format!(
+                "{heading} _(similarity: {:.2})_\n\n{}\n",
+                hit.score,
+                compact_preview(&hit.preview)
+            ));
+            sources.push((hit.vault, hit.path));
+        }
+        if parts.is_empty() {
+            return "No matching indexed notes".into();
+        }
+        if self.expand {
+            // Exclude unrelated vaults before resolving potentially ambiguous links.
+            notes.retain(|(root, _), _| self.roots.contains(root));
+            let mut neighbors = Vec::new();
+            for (note, via) in expand_links(&notes, &sources, 1, multiple_vaults) {
+                let preview = &notes[note].preview;
+                neighbors.push(format!(
+                    "**{}** _(linked via {})_\n\n{}\n",
+                    note.1,
+                    via.1,
+                    compact_preview(preview)
+                ));
+            }
+            if !neighbors.is_empty() {
+                parts.push(
+                    "\n**Wikilink neighbors** _(connected notes not in top results)_\n".into(),
+                );
+                parts.extend(neighbors);
+            }
+        }
+        parts.join("\n---\n")
+    }
+}
+
+fn compact_preview(text: &str) -> String {
+    let mut preview = text.trim().to_owned();
+    while preview.contains("\n\n\n") {
+        preview = preview.replace("\n\n\n", "\n\n");
+    }
+    preview
+}
+
+pub fn search(
+    config: &Config,
+    vaults: &Vaults,
+    args: &Value,
+    path: &std::path::Path,
+) -> io::Result<String> {
+    if args["query"].as_str().unwrap_or_default().trim().is_empty() {
+        return Ok("Please provide a search query.".into());
+    }
+    let search = Search::parse(vaults, args)?;
+    if search.roots.is_empty() {
+        return Ok(search.no_vaults());
+    }
+    let hits = tracked_search(config, &search, path)?;
+    let notes = if search.expand && !hits.is_empty() {
+        graph_notes(config, vaults)?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(search.render(hits, notes, vaults.roots().len() > 1))
+}
+
+pub fn tracked_search(
+    config: &Config,
+    search: &Search<'_>,
+    path: &std::path::Path,
+) -> io::Result<Vec<Hit>> {
+    let started = std::time::Instant::now();
+    let outcome = search_hits(config, search);
+    if let Err(error) = crate::search_metrics::record(
+        path,
+        &config.index.backend,
+        search.mode,
+        outcome.as_ref().ok().map(Vec::len),
+        started.elapsed(),
+    ) {
+        eprintln!("memok: search metrics unavailable: {error}");
+    }
+    outcome
+}
+
+fn search_hits(config: &Config, search: &Search<'_>) -> io::Result<Vec<Hit>> {
+    if search.roots.is_empty() {
+        return Ok(vec![]);
+    }
+    let model = config
+        .ollama
+        .rerank_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    let mut candidates = search.clone();
+    if model.is_some() {
+        candidates.limit = search
+            .limit
+            .max(config.ollama.rerank_candidates.clamp(1, 100));
+    }
+    let hits = match config.index.backend.as_str() {
+        "qdrant" => Qdrant::connect(&config.index)?.search_hits(&config.ollama, &candidates),
+        "postgres" => crate::index::postgres::Store::connect(&config.index)?
+            .search_hits(&config.ollama, &candidates),
+        _ => Err(io::Error::other("Unknown index backend")),
+    }?;
+    let mut seen = BTreeSet::new();
+    let mut hits: Vec<_> = hits
+        .into_iter()
+        .filter(|hit| {
+            hit.score >= search.minimum && seen.insert((hit.vault.clone(), hit.path.clone()))
+        })
+        .take(candidates.limit)
+        .collect();
+    if let Some(model) = model {
+        let ollama = ollama::Ollama::new(&config.ollama);
+        hits = rerank(hits, config.ollama.workers, |hit| {
+            ollama.relevance(model, search.query, &hit.preview)
+        });
+    }
+    hits.truncate(search.limit);
+    Ok(hits)
+}
+
+pub(super) fn rerank(
+    hits: Vec<Hit>,
+    workers: usize,
+    relevance: impl Fn(&Hit) -> f64 + Sync,
+) -> Vec<Hit> {
+    let scores = ollama::ordered_map(&hits, workers, relevance);
+    let mut scored: Vec<_> = scores.into_iter().zip(hits).collect();
+    scored.sort_by(|(left, _), (right, _)| right.total_cmp(left));
+    scored.into_iter().map(|(_, hit)| hit).collect()
+}
+
+#[test]
+fn graph_expansion_respects_the_vault_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().canonicalize().unwrap();
+    let private = work.join("private");
+    std::fs::create_dir(&private).unwrap();
+    let vaults: Vaults = toml::from_str(&format!("vaults=[{work:?},{private:?}]")).unwrap();
+    let root = work.display().to_string();
+    for filtered in [true, false] {
+        let notes = GraphNotes::from([
+            (
+                (root.clone(), "main.md".into()),
+                "[[linked]] [[hidden]]".into(),
+            ),
+            ((root.clone(), "linked.md".into()), "visible".into()),
+            (
+                (private.display().to_string(), "hidden.md".into()),
+                "secret".into(),
+            ),
+        ]);
+        let args =
+            json!({"query":"x","vault":if filtered {root.as_str()} else {""},"graph_expand":true});
+        let search = Search::parse(&vaults, &args).unwrap();
+        let output = search.render(
+            vec![Hit {
+                vault: root.clone(),
+                path: "main.md".into(),
+                preview: "x".into(),
+                score: 1.,
+            }],
+            notes,
+            true,
+        );
+        assert!(output.contains("visible"));
+        assert_eq!(output.contains("secret"), !filtered);
+    }
+}
