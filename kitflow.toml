@@ -1,6 +1,6 @@
 schema = 1
 migrated_box_version = 1
-box_version = 17
+box_version = 18
 
 [selection]
 components = ["rust", "cargo-machete", "rumdl", "rust-tests", "env-example", "agents"]
@@ -27,7 +27,7 @@ once = true
 path = ".gitignore"
 kind = "block"
 key = ""
-sha256 = "bf6904d2a3b1516987e4c92667247da04587834ad7b241ca1999c620f1ce637e"
+sha256 = "c3bc1091c6a689ee499bc904eaf70eee76095fdb49eab29970f2283351ff2d39"
 once = false
 
 [state.artifacts.env-example]
@@ -62,21 +62,21 @@ once = false
 path = "AGENTS.md"
 kind = "file"
 key = ""
-sha256 = "e9308b50035fe9733fe3d5a63c2cfac5df1ffb38731a4e18d3a90cbbfc41a87b"
+sha256 = "ff6ef49fad877edf78652de9e4b074763bc87eac7bee0d36c7a49bc435f04d5a"
 once = false
 
 [state.artifacts.standards]
 path = "STANDARDS.md"
 kind = "file"
 key = ""
-sha256 = "3d48c5a1a5ac072836259a6deee59dcbe2fea667daaae91cf430c717f4af3bfc"
+sha256 = "73e8a68001be22b1df55e1994e0f010135661b4738de1902cade10b6615a62f8"
 once = false
 
 [state.artifacts.tools]
 path = "TOOLS.md"
 kind = "file"
 key = ""
-sha256 = "d421eca3dc75c45363a5076c2e131c9679046d8ea164931854449beda66c96e3"
+sha256 = "9a6e19a2b2d7c0b181e9f22aee078e5dd04f89fbf210f630433d8f79b32fc986"
 once = false
 
 [state.artifacts."defaults.base"]
@@ -203,6 +203,27 @@ path = "mise.toml"
 kind = "defaults"
 key = ""
 sha256 = "82b747009d13fd4229b2efae15b398bec1a11f60e76951e7aeb8fb8a23cf4268"
+once = true
+
+[state.artifacts.skills]
+path = "SKILLS.md"
+kind = "file"
+key = ""
+sha256 = "7de1f767e7be82b0cbbef1a241b9f22f340d186137a96ed43f861a2886414bb1"
+once = true
+
+[state.artifacts.test]
+path = "TEST.md"
+kind = "file"
+key = ""
+sha256 = "99ef632050c95d4940c1e75228e26670e1b7cca2a780fb104d455cbfdfc09206"
+once = false
+
+[state.artifacts.architecture]
+path = "ARCHITECTURE.md"
+kind = "file"
+key = ""
+sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 once = true
 [source]
 kind = "user-box"
