@@ -28,15 +28,56 @@ brew install joynik/tap/memok
 memok init
 ```
 
-Follow the setup prompts. Enter your vault path, keep the local search defaults, and answer `y` for
-your assistant. The first model download is about 480 MiB. For keyword search without the download,
-choose `none` when asked for a model.
+1. Enter the full path to your Obsidian vault (the folder containing your notes). Press Enter on an
+   empty line when you’ve added all your folders.
+2. Press Enter to keep the suggested settings. The first model download is about 480 MiB. For
+   keyword search without the download, enter `none` at the model prompt.
+3. Answer `y` for your assistant. Leave editing off to start with read-only access. Restart your
+   assistant and give MemOk time to read your notes.
 
-Restart your assistant. Once MemOk has finished reading your notes, try this prompt.
+Try asking your assistant a question you can check against a familiar note.
 
 > Find a decision I made recently. Summarize it in one sentence and show me the file it came from.
 
-Prefer to browse first? Run `memok dashboard` to search your notes in a browser.
+## Use the terminal menu
+
+Type `memok` in your terminal and press Enter to open the menu. Use **↑** and **↓** to move. Read
+the hint on the right or below the list in a narrow window. Press **Enter** to select an item. Press
+**Esc** or **q** to leave the main menu.
+
+Select **Language** to switch between English and Russian, or **Theme** to switch between dark and
+light colors. MemOk remembers your choices.
+
+| I want to… | Choose | Or type |
+| --- | --- | --- |
+| Search my notes in a browser | Open dashboard | `memok dashboard` |
+| See which folders I connected | List vaults | `memok vaults` |
+| Check how many notes MemOk has indexed | Service status | `memok status` |
+| Scan my notes again | Reindex vaults | `memok reindex` |
+
+**Missing a note?** Check **List vaults** first. If the folder is missing, run **Set up MemOk** to
+add it. If the folder is correct, try **Reindex vaults**, then search for the note’s title in the
+dashboard.
+
+## Connect your assistant
+
+The optional [MemOk skill](skills/memok/SKILL.md) teaches your assistant when to search or save
+memories. The MCP connection gives it access to your notes. You can set up both from the `memok`
+menu or use these commands.
+
+```sh
+# Install the skill in ~/.agents/skills/memok/
+memok skill install
+
+# Connect Codex with read-only access
+memok connect codex
+```
+
+Replace `codex` with `claude-code`, `claude-desktop`, `opencode`, `pi` or `antigravity`. Use `all`
+to manage all six clients at once.
+
+To let Codex save memories and edit notes, run `memok connect codex --allow-write`. To remove the
+connection, run `memok disconnect codex`. Restart the assistant after changes.
 
 ## What stays private?
 
