@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-23
+
+### Added
+
+- Same-named vaults now have distinct MCP paths. Use the returned `@UUID` to select a vault in
+  search.
+
+### Changed
+
+- Qdrant scans index pages incrementally during cleanup. PostgreSQL embeds long notes in batches of
+  up to 64 passages and commits each note in one transaction.
+
+### Fixed
+
+- MCP rejects ambiguous writes when a vault name overlaps a folder in the primary vault.
+- Linked search results respect the selected vault.
+- The dashboard reserves the index before confirming a job and refreshes counts after indexing.
+
 ## 0.3.0 — 2026-12-16
 
 ### Changed
