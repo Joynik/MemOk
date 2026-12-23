@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.2 — 2026-12-23
+
+### Fixed
+
+- Build Linux ARM64 and x86-64 packages on Ubuntu 24.04 to provide the system libraries required by
+  ONNX Runtime.
+
 ## 0.5.1 — 2026-12-23
 
 ### Changed

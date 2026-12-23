@@ -26,9 +26,9 @@ jobs:
         include:
           - runner: macos-15
             target: aarch64-apple-darwin
-          - runner: ubuntu-22.04-arm
+          - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     env:
       RUST_VERSION: '1.100.1'
