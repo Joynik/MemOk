@@ -1,13 +1,21 @@
+mod encoder;
+mod facts;
+mod query;
+pub use facts::search_facts;
 mod graph;
+mod journal;
+pub(crate) use journal::Journal;
+pub use journal::changes;
 pub(crate) mod postgres;
 mod qdrant;
 mod search;
+pub(crate) mod sqlite;
 mod sync;
 
 pub(crate) use crate::config::{Config, Settings, WatchMode, load};
 use crate::{text::passages, vault::Vaults};
-pub use graph::connections;
 use graph::{GraphNote, GraphNotes};
+pub use graph::{connections, context, doctor};
 pub use qdrant::Qdrant;
 pub use search::{Hit, Search, search, tracked_search};
 use std::{
@@ -41,6 +49,7 @@ pub fn prune(path: &std::path::Path) -> io::Result<usize> {
     let (config, vaults) = load(path)?;
     let paths = current_paths(&vaults)?;
     match config.index.backend.as_str() {
+        "sqlite" => sqlite::Store::connect(&config.index)?.prune(&paths),
         "qdrant" => Qdrant::connect(&config.index)?.prune(&paths),
         "postgres" => crate::index::postgres::Store::connect(&config.index)?.prune(&paths),
         _ => Err(io::Error::other("Unknown index backend")),
@@ -50,6 +59,7 @@ pub fn prune(path: &std::path::Path) -> io::Result<usize> {
 pub fn inventory(config: &Config, vaults: &Vaults) -> io::Result<Vec<IndexedNote>> {
     let roots = vaults.canonical_roots();
     let mut notes = match config.index.backend.as_str() {
+        "sqlite" => sqlite::Store::connect(&config.index)?.inventory(),
         "qdrant" => Qdrant::connect(&config.index)?.inventory(),
         "postgres" => crate::index::postgres::Store::connect(&config.index)?.inventory(),
         _ => Err(io::Error::other("Unknown index backend")),

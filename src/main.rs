@@ -1,8 +1,11 @@
 mod clients;
 mod config;
 mod dashboard;
+mod import;
 mod index;
 mod index_worker;
+mod knowledge;
+mod local_model;
 mod mcp;
 mod menu;
 mod migrate;
@@ -24,7 +27,7 @@ use std::process::{Command, ExitCode};
 const HELP: &str = "\
 MemOk
 
-  memok init [--vault PATH] [--backend qdrant|postgres] [--check] [--dry-run]
+  memok init [--vault PATH] [--backend qdrant|postgres|sqlite] [--embedding-model MODEL] [--check] [--dry-run]
   memok connect CLIENT [--allow-write] [--dry-run]
   memok disconnect [CLIENT] [--dry-run]
   memok run [--allow-write]
@@ -35,6 +38,8 @@ MemOk
   memok logs [--lines N] [--follow] [--dashboard]
   memok dashboard [--no-open | stop | restart | serve [PORT]]
   memok migrate [--embedding-model MODEL] [--backend BACKEND] [--dry-run] [--yes]
+  memok doctor
+  memok import-chats FILE --into FOLDER [--dry-run]
   memok reindex
   memok config path
   memok config edit
@@ -51,7 +56,7 @@ poll_interval_seconds = 10
 
 [ollama]
 url = "http://127.0.0.1:11434"
-model = "qwen3-embedding:0.6b"
+model = "local:e5-small"
 batch_size = 16
 workers = 1
 timeout_seconds = 30
@@ -59,7 +64,7 @@ timeout_seconds = 30
 # rerank_candidates = 20
 
 [index]
-backend = "qdrant"
+backend = "sqlite"
 qdrant_url = "http://127.0.0.1:6333"
 qdrant_collection = "memok"
 postgres_url = "postgresql://localhost/memok"
@@ -69,6 +74,15 @@ search_language = "russian"
 port = 8765
 "#;
 
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(out, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    out
+}
+
 fn config_path() -> io::Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
@@ -76,13 +90,16 @@ fn config_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".config/memok/config.toml"))
 }
 
-fn create_config(path: &Path) -> io::Result<()> {
+fn config_directory(path: &Path) -> io::Result<()> {
     let directory = path.parent().expect("config path has a parent");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(directory)?;
+        .create(directory)
+}
 
+fn create_config(path: &Path) -> io::Result<()> {
+    config_directory(path)?;
     match OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -178,6 +195,11 @@ fn run() -> io::Result<()> {
             dashboard::serve(&path, Some(port.parse::<u16>().map_err(io::Error::other)?))?;
         }
         [command, rest @ ..] if command == "migrate" => migrate::run(&path, rest)?,
+        [command] if command == "doctor" => {
+            let (config, vaults) = index::load(&path)?;
+            println!("{}", index::doctor(&config, &vaults)?);
+        }
+        [command, rest @ ..] if command == "import-chats" => import::run(&path, rest)?,
         [command] if command == "reindex" => {
             let count = index::sync(&path, true)?;
             println!("Indexed {count} notes");
@@ -221,9 +243,18 @@ fn run() -> io::Result<()> {
             } else {
                 println!("Dashboard: stopped");
             }
+            if config.as_ref().is_some_and(index::Config::text_only) {
+                println!("SQLite text-only mode");
+                return Ok(());
+            }
+            if settings.model.starts_with("local:") {
+                local_model::resolve(&settings.model)?;
+                println!("Configured local model {} (not probed)", settings.model);
+                return Ok(());
+            }
             let dimension = ollama::Ollama::new(&settings).dimension()?;
             println!(
-                "Ollama model {} returned {dimension} dimensions",
+                "Embedding model {} returned {dimension} dimensions",
                 settings.model
             );
         }

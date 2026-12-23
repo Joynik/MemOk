@@ -20,6 +20,7 @@ pub struct Search<'a> {
     pub roots: Vec<String>,
     vault_filter: &'a str,
     expand: bool,
+    explain: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -32,7 +33,66 @@ pub struct Hit {
     pub score: f64,
 }
 
+// Common function words must not outweigh the embedding for natural-language questions.
+// Preserve literal keyword queries, including searches for an individual preposition.
+pub(super) fn lexical_terms(query: &str, hybrid: bool) -> Vec<String> {
+    let mut terms: Vec<_> = query
+        .split_whitespace()
+        .take(64)
+        .map(crate::text::fold)
+        .collect();
+    if hybrid {
+        const COMMON: &str = "в во на за из из-за к ко у с со по для от до о об при под над или а и не как что где когда какой какая какие какое чем это ли же бы a an the of in on to for and is how where what when";
+        let common = |term: &str| {
+            let word = term.trim_matches(|c: char| !c.is_alphanumeric());
+            COMMON.split_whitespace().any(|t| t == word)
+        };
+        if terms.iter().any(|t| !common(t)) {
+            terms.retain(|t| !common(t));
+        }
+    }
+    terms
+}
+
+// E5 scores occupy a narrow range. Keep a single literal hit from dominating a long question.
+pub(super) fn lexical_weight(model: &str, terms: usize) -> f64 {
+    if model == "local:e5-small" {
+        0.05 / terms.max(1) as f64
+    } else {
+        0.3
+    }
+}
+
+pub(super) fn selected_roots(vaults: &Vaults, vault_filter: &str) -> Vec<String> {
+    vaults
+        .roots()
+        .iter()
+        .filter_map(|root| {
+            let canonical = root.canonicalize().ok()?;
+            (vault_filter.is_empty()
+                || (vault_filter.starts_with('@') && Vaults::identifier(root) == vault_filter)
+                || root.to_str() == Some(vault_filter)
+                || canonical.to_str() == Some(vault_filter)
+                || root.file_name().and_then(|name| name.to_str()) == Some(vault_filter))
+            .then(|| canonical.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
 impl<'a> Search<'a> {
+    pub fn for_config(config: &Config, vaults: &Vaults, args: &'a Value) -> io::Result<Self> {
+        let mut search = Self::parse(vaults, args)?;
+        if config.text_only() {
+            if search.mode == "semantic" {
+                return Err(io::Error::other(
+                    "Semantic search requires an embedding model",
+                ));
+            }
+            search.mode = "keyword";
+        }
+        Ok(search)
+    }
+
     pub fn parse(vaults: &Vaults, args: &'a Value) -> io::Result<Self> {
         let query = args["query"].as_str().unwrap_or_default().trim();
         if query.is_empty() {
@@ -45,19 +105,7 @@ impl<'a> Search<'a> {
             .unwrap_or_default()
             .clamp(0., 1.);
         let vault_filter = args["vault"].as_str().unwrap_or_default().trim();
-        let roots: Vec<_> = vaults
-            .roots()
-            .iter()
-            .filter_map(|root| {
-                let canonical = root.canonicalize().ok()?;
-                (vault_filter.is_empty()
-                    || (vault_filter.starts_with('@') && Vaults::identifier(root) == vault_filter)
-                    || root.to_str() == Some(vault_filter)
-                    || canonical.to_str() == Some(vault_filter)
-                    || root.file_name().and_then(|name| name.to_str()) == Some(vault_filter))
-                .then(|| canonical.to_string_lossy().into_owned())
-            })
-            .collect();
+        let roots = selected_roots(vaults, vault_filter);
         let mode = match mode {
             "semantic" | "keyword" => mode,
             _ => "hybrid",
@@ -69,6 +117,7 @@ impl<'a> Search<'a> {
             minimum,
             roots,
             vault_filter,
+            explain: args["explain"] == true,
             expand: args["graph_expand"] == true,
         })
     }
@@ -116,6 +165,21 @@ impl<'a> Search<'a> {
                     name.to_string_lossy(),
                     hit.path
                 );
+            }
+            if self.explain {
+                let preview = crate::text::fold(&hit.preview);
+                let terms = self
+                    .query
+                    .split_whitespace()
+                    .filter(|term| preview.contains(&crate::text::fold(term)))
+                    .take(12)
+                    .collect::<Vec<_>>();
+                let evidence = if terms.is_empty() {
+                    "no literal query terms in preview".to_owned()
+                } else {
+                    format!("preview contains {}", terms.join(", "))
+                };
+                heading.push_str(&format!(" [{}; {evidence}]", self.mode));
             }
             parts.push(format!(
                 "{heading} _(similarity: {:.2})_\n\n{}\n",
@@ -168,11 +232,27 @@ pub fn search(
     if args["query"].as_str().unwrap_or_default().trim().is_empty() {
         return Ok("Please provide a search query.".into());
     }
-    let search = Search::parse(vaults, args)?;
+    let boolean = args["mode"] == "boolean" || args.get("folder").is_some();
+    if boolean
+        && args["mode"]
+            .as_str()
+            .is_some_and(|m| !matches!(m, "boolean" | "keyword"))
+    {
+        return Err(io::Error::other("Use Boolean or keyword mode with folder"));
+    }
+    let mut search = Search::for_config(config, vaults, args)?;
     if search.roots.is_empty() {
         return Ok(search.no_vaults());
     }
-    let hits = tracked_search(config, &search, path)?;
+    let hits = if boolean {
+        search.mode = "boolean";
+        if search.expand {
+            return Err(io::Error::other("Graph expansion requires indexed search"));
+        }
+        super::query::scan(vaults, &search, args["folder"].as_str().unwrap_or_default())?
+    } else {
+        tracked_search(config, &search, path)?
+    };
     let notes = if search.expand && !hits.is_empty() {
         graph_notes(config, vaults)?
     } else {
@@ -209,7 +289,7 @@ fn search_hits(config: &Config, search: &Search<'_>) -> io::Result<Vec<Hit>> {
         .rerank_model
         .as_deref()
         .map(str::trim)
-        .filter(|model| !model.is_empty());
+        .filter(|model| ollama::uses_ollama(&config.ollama.model) && !model.is_empty());
     let mut candidates = search.clone();
     if model.is_some() {
         candidates.limit = search
@@ -217,6 +297,9 @@ fn search_hits(config: &Config, search: &Search<'_>) -> io::Result<Vec<Hit>> {
             .max(config.ollama.rerank_candidates.clamp(1, 100));
     }
     let hits = match config.index.backend.as_str() {
+        "sqlite" => {
+            super::sqlite::Store::connect(&config.index)?.search_hits(&config.ollama, &candidates)
+        }
         "qdrant" => Qdrant::connect(&config.index)?.search_hits(&config.ollama, &candidates),
         "postgres" => crate::index::postgres::Store::connect(&config.index)?
             .search_hits(&config.ollama, &candidates),
@@ -287,4 +370,14 @@ fn graph_expansion_respects_the_vault_filter() {
         assert!(output.contains("visible"));
         assert_eq!(output.contains("secret"), !filtered);
     }
+}
+
+#[test]
+fn hybrid_ignores_function_words_but_keeps_literal_queries() {
+    assert_eq!(
+        lexical_terms("Когда везти кошку на вакцинацию?", true),
+        ["везти", "кошку", "вакцинацию?"]
+    );
+    assert_eq!(lexical_terms("на", true), ["на"]);
+    assert_eq!(lexical_terms("на диске", false), ["на", "диске"]);
 }

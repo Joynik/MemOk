@@ -93,10 +93,22 @@ async function fetchStats() {
         : t('Unavailable');
     }
 
+    const mode = document.getElementById('search-mode');
+    const textOnly = Boolean(s.text_only);
+    if (mode.dataset.textOnly !== String(textOnly)) {
+      mode.dataset.textOnly = String(textOnly);
+      if (textOnly) mode.value = 'keyword';
+      for (const option of mode.options) option.disabled = textOnly && option.value !== 'keyword';
+      syncCustomSelects();
+    }
     dot(document.getElementById('dot-db'), s.db_ok);
     dot(document.getElementById('dot-ollama'), s.ollama_ok);
     dot(document.getElementById('dot-model'), s.model_loaded);
+    for (const id of ['dot-model', 'dot-ollama', 'lbl-model', 'lbl-ollama']) {
+      document.getElementById(id).classList.toggle('hidden', Boolean(s.text_only || s.local_model));
+    }
 
+    if (s.local_model) document.getElementById('lbl-model').classList.remove('hidden');
     document.getElementById('lbl-db').textContent =
       s.db_ok ? s.db_label : s.db_label + ' — ' + t('DOWN');
     document.getElementById('err-db').textContent =
@@ -106,8 +118,8 @@ async function fetchStats() {
       s.ollama_ok ? 'Ollama' : 'Ollama — ' + t('DOWN');
     document.getElementById('btn-ollama').classList.toggle('hidden', s.ollama_ok || !s.can_start_ollama);
     document.getElementById('lbl-model').textContent =
-      s.model_loaded ? s.embedding_model : t('Model — NOT LOADED');
-    document.getElementById('vector-card').classList.toggle('hidden', s.db_label === 'Qdrant');
+      (s.local_model || s.model_loaded) ? s.embedding_model : t('Model — NOT LOADED');
+    document.getElementById('vector-card').classList.toggle('hidden', s.db_label === 'Qdrant' || Boolean(s.text_only || s.local_model));
     document.getElementById('lbl-vector').textContent = s.vector_label;
 
     document.getElementById('v-indexed').textContent = s.indexed_count;
@@ -357,7 +369,7 @@ function syncCustomSelects() {
     trigger.setAttribute('aria-label', t(label) + ': ' + value.textContent);
     menu.setAttribute('aria-label', t(label));
     menu.replaceChildren();
-    Array.from(select.options).forEach((option, index) => {
+    Array.from(select.options).filter(option => !option.disabled).forEach((option, index) => {
       const item = document.createElement('button');
       item.type = 'button';
       item.className = 'select-option';
@@ -442,7 +454,9 @@ function initCustomSelect(select, label) {
     if (!items.length) {
       return;
     }
-    const selected = Math.max(0, select.selectedIndex);
+    const selected = Math.max(0, Array.from(items).findIndex(
+      item => item.getAttribute('aria-selected') === 'true'
+    ));
     const index = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
       : event.key === 'ArrowUp' ? Math.max(0, selected - 1) : Math.min(items.length - 1, selected + 1);
     items[index].focus();

@@ -3,17 +3,18 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
+use ignore::WalkBuilder;
 use jiff::{Timestamp, ZonedDateTime};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use serde_yaml_ng::{Mapping, Value as Yaml};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     io::{self, Write},
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime},
 };
-use walkdir::WalkDir;
 
 #[derive(Deserialize)]
 pub struct Vaults {
@@ -62,6 +63,9 @@ impl Vaults {
                 .is_ok_and(|relative| {
                     !relative.components().any(|part| {
                         let name = part.as_os_str().to_string_lossy();
+                        if matches!(name.as_ref(), ".gitignore" | ".memokignore") {
+                            return false;
+                        }
                         name.starts_with('.')
                             || self.excluded_directories.iter().any(|dir| dir == &name)
                     })
@@ -80,14 +84,28 @@ impl Vaults {
         &self,
         root: &Path,
     ) -> io::Result<impl Iterator<Item = io::Result<(String, String)>>> {
+        self.notes_in(root, Path::new(""))
+    }
+
+    pub(crate) fn notes_in(
+        &self,
+        root: &Path,
+        folder: &Path,
+    ) -> io::Result<impl Iterator<Item = io::Result<(String, String)>>> {
         let directory = Dir::open_ambient_dir(root, ambient_authority())?;
-        Ok(self.walk_notes(root).map(move |path| {
-            let path = path?;
-            let bytes = directory.read(&path).map_err(|error| {
-                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-            })?;
-            Ok((self.label(root, &path), decode_note(&bytes)))
-        }))
+        Ok(self
+            .walk_notes(root)
+            .filter(move |path| match path {
+                Ok(p) => p.starts_with(folder),
+                Err(_) => true,
+            })
+            .map(move |path| {
+                let path = path?;
+                let bytes = directory.read(&path).map_err(|error| {
+                    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+                })?;
+                Ok((self.label(root, &path), decode_note(bytes)))
+            }))
     }
 
     pub fn resolve(&self, input: &str) -> io::Result<(&Path, PathBuf)> {
@@ -180,21 +198,28 @@ impl Vaults {
     }
 
     fn walk_notes(&self, root: &Path) -> impl Iterator<Item = io::Result<PathBuf>> {
-        WalkDir::new(root)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|entry| {
-                let name = entry.file_name().to_string_lossy();
+        let excluded = self.excluded_directories.clone();
+        WalkBuilder::new(root)
+            .parents(false)
+            .git_global(false)
+            .git_exclude(false)
+            .ignore(false)
+            .require_git(false)
+            .add_custom_ignore_filename(".memokignore")
+            .sort_by_file_name(std::ffi::OsStr::cmp)
+            .filter_entry(move |entry| {
                 entry.depth() == 0
-                    || (!name.starts_with('.')
-                        && !(entry.file_type().is_dir()
-                            && self.excluded_directories.iter().any(|dir| dir == &name)))
+                    || !entry.file_type().is_some_and(|ty| ty.is_dir())
+                    || !excluded
+                        .iter()
+                        .any(|dir| entry.file_name() == std::ffi::OsStr::new(dir))
             })
+            .build()
             .filter_map(move |entry| match entry {
                 Err(error) => Some(Err(io::Error::other(error))),
                 Ok(entry)
-                    if entry.file_type().is_file()
-                        && entry.path().extension().is_some_and(|ext| ext == "md") =>
+                    if entry.file_type().is_some_and(|t| t.is_file())
+                        && markdown_path(entry.path()) =>
                 {
                     Some(
                         entry
@@ -206,6 +231,30 @@ impl Vaults {
                 }
                 Ok(_) => None,
             })
+    }
+
+    pub(crate) fn import_new(&self, input: &str, text: &str, dry: bool) -> io::Result<bool> {
+        let (root, path) = self.resolve_write(input)?;
+        let directory = Dir::open_ambient_dir(root, ambient_authority())?;
+        match directory.symlink_metadata(&path) {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        if dry {
+            return Ok(true);
+        }
+        if let Some(parent) = path.parent() {
+            directory.create_dir_all(parent)?;
+        }
+        let (parent, name) = parent_and_name(&directory, &path)?;
+        match publish(parent, name, None, true, |file| {
+            file.write_all(text.as_bytes())
+        }) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn call(&self, name: &str, args: &Value) -> io::Result<String> {
@@ -257,13 +306,40 @@ impl Vaults {
                         .join("\n")
                 })
             }
+            "infer_schema" => {
+                let paths = args["filepaths"]
+                    .as_array()
+                    .filter(|v| !v.is_empty() && v.len() <= 100)
+                    .ok_or_else(|| io::Error::other("Provide 1–100 sample files"))?;
+                let notes = paths.iter().map(|p| {
+                    self.read(
+                        p.as_str()
+                            .ok_or_else(|| io::Error::other("Invalid sample path"))?,
+                    )
+                });
+                Ok(crate::knowledge::infer(notes)?.to_string())
+            }
             "get_file" => {
                 let path = filepath()?;
-                match self.read(path) {
+                match self.bytes(path) {
+                    Ok(bytes) => {
+                        let revision = (args["include_checksum"] == true).then(|| checksum(&bytes));
+                        let note = decode_note(bytes);
+                        let content = crate::knowledge::read_slice(&note, args)?;
+                        if let Some(hash) = revision {
+                            Ok(json!({"content":content,"checksum":hash}).to_string())
+                        } else {
+                            if content.len() == note.len() {
+                                Ok(note)
+                            } else {
+                                Ok(content.to_owned())
+                            }
+                        }
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         Ok(format!("File not found: {path}"))
                     }
-                    result => result,
+                    Err(error) => Err(error),
                 }
             }
             "get_files_batch" => {
@@ -285,10 +361,51 @@ impl Vaults {
                 }
                 Ok(parts.join("\n\n"))
             }
+            "validate_note" => crate::knowledge::validate(&self.read(filepath()?)?, args),
+            "edit_note" | "move_note" => {
+                let source = filepath()?;
+                let (root, path) = self.resolve_write(source)?;
+                let directory = Dir::open_ambient_dir(root, ambient_authority())?;
+                if !directory.symlink_metadata(&path)?.is_file() || !markdown_path(&path) {
+                    return Err(io::Error::other("Expected a regular Markdown file"));
+                }
+                if name == "move_note" {
+                    verify_revision(&directory, &path, args)?;
+                    let destination = string(args, "destination")?;
+                    let (other, target) = self.resolve_write(destination)?;
+                    if root != other || !markdown_path(&target) {
+                        return Err(io::Error::other("Move within one vault to a Markdown path"));
+                    }
+                    // Resolve both parents through the vault capability. Only single path
+                    // components may reach the no-replace system call.
+                    let (from, old) = parent_and_name(&directory, &path)?;
+                    let (to, new) = parent_and_name(&directory, &target)?;
+                    rustix::fs::renameat_with(
+                        &from,
+                        old,
+                        &to,
+                        new,
+                        rustix::fs::RenameFlags::NOREPLACE,
+                    )?;
+                    return Ok(format!("Moved {source} to {destination}"));
+                }
+                let original = directory.read_to_string(&path)?;
+                check_bytes(original.as_bytes(), args)?;
+                let edited = crate::knowledge::edit(&original, args)?;
+                replace_file(&directory, &path, |file| {
+                    file.write_all(edited.as_bytes())?;
+                    if directory.read_to_string(&path)? != original {
+                        return Err(io::Error::other("Note changed during edit"));
+                    }
+                    Ok(())
+                })?;
+                Ok(format!("Edited {source}"))
+            }
             "write_file" | "append_content" => {
                 let filepath = filepath()?;
                 let (root, path) = self.resolve_write(filepath)?;
                 let directory = Dir::open_ambient_dir(root, ambient_authority())?;
+                verify_revision(&directory, &path, args)?;
                 let content = string(args, "content")?;
                 let append = name == "append_content";
                 let content = if append {
@@ -321,7 +438,10 @@ impl Vaults {
         }
     }
 
-    fn read(&self, input: &str) -> io::Result<String> {
+    pub(crate) fn read(&self, input: &str) -> io::Result<String> {
+        Ok(decode_note(self.bytes(input)?))
+    }
+    fn bytes(&self, input: &str) -> io::Result<Vec<u8>> {
         let (root, path) = self.resolve(input)?;
         let directory = Dir::open_ambient_dir(root, ambient_authority())?;
         if !directory.metadata(&path)?.is_file() {
@@ -330,7 +450,7 @@ impl Vaults {
                 "Expected a regular file",
             ));
         }
-        Ok(decode_note(&directory.read(&path)?))
+        directory.read(&path)
     }
 
     fn search(&self, args: &Value) -> io::Result<String> {
@@ -348,7 +468,7 @@ impl Vaults {
                 let Ok(bytes) = directory.read(&path) else {
                     continue;
                 };
-                let text = decode_note(&bytes);
+                let text = decode_note(bytes);
                 let excerpts: Vec<_> = literal_matches(&text, &needle, 3)
                     .into_iter()
                     .map(|(start, stop)| {
@@ -419,6 +539,18 @@ fn folded_matches_keep_original_character_positions() {
     assert_eq!(literal_matches("абАбаб", "аб", 2), [(0, 2), (2, 4)]);
 }
 
+fn parent_and_name<'a>(directory: &Dir, path: &'a Path) -> io::Result<(Dir, &'a std::ffi::OsStr)> {
+    let parent = directory.open_dir(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("Expected a file name"))?;
+    Ok((parent, name))
+}
+
 fn replace_file(
     directory: &Dir,
     path: &Path,
@@ -429,14 +561,7 @@ fn replace_file(
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.into(),
         Err(error) => return Err(error),
     };
-    let parent = directory.open_dir(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("Expected a file name"))?;
+    let (parent, name) = parent_and_name(directory, &path)?;
     let metadata = match parent.symlink_metadata(name) {
         Ok(metadata) if metadata.is_file() => {
             parent.open_with(name, OpenOptions::new().write(true))?;
@@ -446,13 +571,27 @@ fn replace_file(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+    publish(parent, name, metadata, false, write)
+}
+
+fn publish(
+    parent: Dir,
+    name: &std::ffi::OsStr,
+    metadata: Option<cap_std::fs::Metadata>,
+    create_only: bool,
+    write: impl FnOnce(&mut cap_std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let temporary = format!(".memok-{}.tmp", uuid::Uuid::new_v4());
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        options.mode(if metadata.is_some() { 0o600 } else { 0o666 });
+        options.mode(if create_only || metadata.is_some() {
+            0o600
+        } else {
+            0o666
+        });
     }
     let mut file = parent.open_with(&temporary, &options)?;
     let result = (|| {
@@ -461,7 +600,18 @@ fn replace_file(
             file.set_permissions(metadata.permissions())?;
         }
         file.sync_all()?;
-        parent.rename(&temporary, &parent, name)
+        if create_only {
+            rustix::fs::renameat_with(
+                &parent,
+                temporary.as_str(),
+                &parent,
+                name,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+            Ok(())
+        } else {
+            parent.rename(&temporary, &parent, name)
+        }
     })();
     if result.is_err() {
         let _ = parent.remove_file(&temporary);
@@ -469,11 +619,42 @@ fn replace_file(
     result
 }
 
-fn decode_note(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len());
-    for chunk in bytes.utf8_chunks() {
-        text.push_str(chunk.valid());
+fn checksum(bytes: &[u8]) -> String {
+    crate::hex_digest(&Sha256::digest(bytes))
+}
+fn check_bytes(bytes: &[u8], args: &Value) -> io::Result<()> {
+    if let Some(expected) = args.get("expected_checksum")
+        && expected != &checksum(bytes)
+    {
+        return Err(io::Error::other(
+            "Revision conflict. Read the current note before editing.",
+        ));
     }
+    Ok(())
+}
+fn verify_revision(dir: &Dir, path: &Path, args: &Value) -> io::Result<()> {
+    if args.get("expected_checksum").is_some() {
+        if !dir.symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other("Expected a regular file"));
+        }
+        check_bytes(&dir.read(path)?, args)?;
+    }
+    Ok(())
+}
+
+fn markdown_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+}
+
+fn decode_note(bytes: Vec<u8>) -> String {
+    let text = String::from_utf8(bytes).unwrap_or_else(|error| {
+        error
+            .as_bytes()
+            .utf8_chunks()
+            .map(|chunk| chunk.valid())
+            .collect()
+    });
     if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {

@@ -65,6 +65,14 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
                         ("search_vault", Some(current)) => {
                             index::search(current, &vaults, &params["arguments"], path)
                         }
+                        ("doctor", Some(current)) => index::doctor(current, &vaults),
+                        ("search_facts", Some(current)) => {
+                            index::search_facts(current, &vaults, &params["arguments"])
+                        }
+                        ("changes", Some(_)) => index::changes(&vaults, &params["arguments"]),
+                        ("build_context", Some(current)) => {
+                            index::context(current, &vaults, &params["arguments"])
+                        }
                         ("list_indexed_notes", Some(current)) => index::list(current, &vaults),
                         ("get_note_connections", current) => {
                             index::connections(current, &vaults, &params["arguments"])
@@ -73,6 +81,14 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
                             Ok("No vault configured. Set vaults in config.toml.".into())
                         }
                         ("reindex_vault", Some(_)) => worker.reindex(&vaults),
+                        _ if is_write(name) => {
+                            let guard = std::fs::File::options()
+                                .create(true)
+                                .append(true)
+                                .open(path.with_file_name("write.lock"))?;
+                            guard.lock()?;
+                            vaults.call(name, &params["arguments"])
+                        }
                         _ => vaults.call(name, &params["arguments"]),
                     })
                 };
@@ -97,7 +113,10 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
 }
 
 fn is_write(name: &str) -> bool {
-    matches!(name, "append_content" | "write_file")
+    matches!(
+        name,
+        "append_content" | "write_file" | "edit_note" | "move_note"
+    )
 }
 
 fn error(id: &Value, code: i32, message: &str) -> Value {
@@ -113,20 +132,23 @@ fn send(output: &mut impl Write, value: &Value) -> io::Result<()> {
 fn tools(allow_write: bool, indexed: bool) -> Vec<Value> {
     let mut tools: Vec<Value> =
         serde_json::from_str(include_str!("vault_tools.json")).expect("valid tool schemas");
-    tools.retain(|tool| allow_write || !is_write(tool["name"].as_str().unwrap_or_default()));
 
     if indexed {
+        let knowledge: Vec<Value> =
+            serde_json::from_str(include_str!("knowledge_tools.json")).expect("valid tool schemas");
+        tools.extend(knowledge);
         tools.extend([
             json!({"name":"search_vault","description":"Search indexed notes by meaning, keywords, or both","inputSchema":{
                 "type":"object","required":["query"],"properties":{
-                    "query":{"type":"string"},"mode":{"type":"string","enum":["hybrid","semantic","keyword"],"default":"hybrid"},
+                    "query":{"type":"string"},"folder":{"type":"string","description":"Relative folder. Uses live Boolean search with AND, OR, NOT, quoted phrases and tag:name."},"mode":{"type":"string","enum":["hybrid","semantic","keyword","boolean"],"default":"hybrid"},
                     "limit":{"type":"integer","default":5},"min_similarity":{"type":"number","default":0},
-                    "vault":{"type":"string"},"graph_expand":{"type":"boolean","default":false}
+                    "explain":{"type":"boolean","description":"Show search mode and literal query terms found in each preview."},"vault":{"type":"string"},"graph_expand":{"type":"boolean","default":false}
                 }
             }}),
             json!({"name":"list_indexed_notes","description":"List indexed notes and timestamps","inputSchema":{"type":"object","properties":{}}}),
             json!({"name":"reindex_vault","description":"Update the note index in the background","inputSchema":{"type":"object","properties":{}}}),
         ]);
     }
+    tools.retain(|tool| allow_write || !is_write(tool["name"].as_str().unwrap_or_default()));
     tools
 }

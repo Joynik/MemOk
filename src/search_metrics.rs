@@ -45,7 +45,7 @@ pub fn record(
     results: Option<usize>,
     elapsed: Duration,
 ) -> io::Result<()> {
-    if !matches!(backend, "qdrant" | "postgres")
+    if !matches!(backend, "qdrant" | "postgres" | "sqlite")
         || !matches!(mode, "hybrid" | "semantic" | "keyword")
     {
         return Ok(());
@@ -108,7 +108,7 @@ pub fn snapshot(path: &Path) -> Value {
         .into_iter()
         .filter(|row| (current - 23..=current).contains(&row.hour))
     {
-        if !matches!(row.backend.as_str(), "qdrant" | "postgres")
+        if !matches!(row.backend.as_str(), "qdrant" | "postgres" | "sqlite")
             || !matches!(row.mode.as_str(), "hybrid" | "semantic" | "keyword")
             || !matches!(row.outcome.as_str(), "success" | "error")
         {

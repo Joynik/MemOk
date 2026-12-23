@@ -5,6 +5,7 @@ use std::{io, path::Path};
 #[derive(Deserialize)]
 pub struct Settings {
     pub backend: String,
+    pub sqlite_name: Option<String>,
     #[serde(default = "postgres_schema")]
     pub postgres_schema: String,
     pub postgres_url: Option<String>,
@@ -93,4 +94,29 @@ fn optional_index_preserves_vault_settings_and_rejects_invalid_profiles() {
     assert_eq!(config.unwrap().index.backend, "postgres");
     assert_eq!(vaults.roots(), [Path::new("/one")]);
     assert!(!vaults.should_rescan(Path::new("/one/Archive/test.md")));
+}
+
+impl Config {
+    pub fn validate_model(&self) -> io::Result<()> {
+        let model = &self.ollama.model;
+        if model == "none" && !self.text_only() {
+            return Err(io::Error::other(
+                "Model none requires SQLite. Choose an embedding model for this backend.",
+            ));
+        }
+        if model.starts_with("local:") {
+            crate::local_model::resolve(model)?;
+        }
+        Ok(())
+    }
+    pub fn text_only(&self) -> bool {
+        self.index.backend == "sqlite" && self.ollama.model == "none"
+    }
+    pub fn dimension(&self) -> io::Result<usize> {
+        if self.text_only() {
+            Ok(0)
+        } else {
+            ollama::Ollama::new(&self.ollama).dimension()
+        }
+    }
 }

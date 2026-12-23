@@ -1,11 +1,11 @@
 use super::{
     GraphNote, GraphNotes, Hit, IndexedNote, PASSAGE_BATCH, Search, Settings, SyncReport, passages,
-    sync_notes, sync_vaults,
+    sync_vaults,
 };
 use crate::{ollama, vault::Vaults};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -364,8 +364,9 @@ impl Qdrant {
         ollama: &ollama::Settings,
         force: bool,
         dimension: usize,
+        journal: &mut super::Journal,
     ) -> io::Result<SyncReport> {
-        let client = ollama::Ollama::new(ollama);
+        let mut encoder = super::encoder::Encoder::new(ollama, dimension, force);
         self.ensure_collection(&ollama.model, dimension)?;
         // The first passage of each generation also tracks interrupted writes.
         struct Revision {
@@ -401,48 +402,48 @@ impl Qdrant {
         Ok(sync_vaults(vaults, |root, vault, changed| {
             let mut existing_notes = old.remove(vault).unwrap_or_default();
             let previously_indexed = !existing_notes.is_empty();
-            sync_notes(vaults, root, previously_indexed, |path, text| {
-                let existing = existing_notes.remove(path);
-                let mut hash = String::with_capacity(64);
-                for byte in Sha256::digest(text.as_bytes()) {
-                    use std::fmt::Write;
-                    write!(&mut hash, "{byte:02x}").expect("writing to a string cannot fail");
-                }
-                let stale = existing.as_ref().is_some_and(|revision| {
-                    revision.stale || revision.hash != hash || revision.model != ollama.model
-                });
-                if !force && !stale && existing.is_some_and(|revision| revision.published) {
-                    return Ok(());
-                }
-                let passages = passages(text);
-                let indexed_at = jiff::Timestamp::now().to_string();
-                let mut first_vector = None;
-                for (batch_index, batch) in passages.chunks(PASSAGE_BATCH).enumerate() {
-                    let vectors = client.embed_passages(batch)?;
-                    let mut points = Vec::with_capacity(batch.len());
-                    for (offset, (text, vector)) in batch.iter().zip(vectors).enumerate() {
-                        let passage = batch_index * PASSAGE_BATCH + offset;
-                        if passage == 0 {
-                            first_vector = Some(vector.clone());
-                        }
-                        if vector.len() != dimension {
-                            return Err(io::Error::other(
-                                "Ollama changed vector dimension during indexing",
-                            ));
-                        }
-
-                        points.push(json!({
-                            "id":point_id(&(&vault,&path,&hash,&ollama.model,passage))?,
-                            "vector":{"dense":vector,"bm25":bm25(text)},"payload":{
-                                "kind":"passage","vault":vault,"path":path,"passage":passage,
-                                "hash":hash,"model":ollama.model,"indexed_at":indexed_at
-                            }
-                        }));
+            journal.tracked_notes(
+                vaults,
+                root,
+                previously_indexed,
+                |path, text, digest| {
+                    let existing = existing_notes.remove(path);
+                    let hash=crate::hex_digest(digest);
+                    let stale = existing.as_ref().is_some_and(|revision| {
+                        revision.stale || revision.hash != hash || revision.model != ollama.model
+                    });
+                    if !force && !stale && existing.is_some_and(|revision| revision.published) {
+                        return Ok(());
                     }
-                    self.request("PUT", "/points?wait=true", json!({"points":points}))?;
-                }
-                let note_id = point_id(&(&vault, &path))?;
-                self.request(
+                    let passages = passages(text);
+                    let indexed_at = jiff::Timestamp::now().to_string();
+                    let mut first_vector = None;
+                    for (batch_index, batch) in passages.chunks(PASSAGE_BATCH).enumerate() {
+                        let vectors = encoder.encode(batch)?;
+                        let mut points = Vec::with_capacity(batch.len());
+                        for (offset, (text, vector)) in batch.iter().zip(vectors).enumerate() {
+                            let passage = batch_index * PASSAGE_BATCH + offset;
+                            if passage == 0 {
+                                first_vector = Some(vector.clone());
+                            }
+                            if vector.len() != dimension {
+                                return Err(io::Error::other(
+                                    "Ollama changed vector dimension during indexing",
+                                ));
+                            }
+
+                            points.push(json!({
+                                "id":point_id(&(&vault,&path,&hash,&ollama.model,passage))?,
+                                "vector":{"dense":vector,"bm25":bm25(text)},"payload":{
+                                    "kind":"passage","vault":vault,"path":path,"passage":passage,
+                                    "hash":hash,"model":ollama.model,"indexed_at":indexed_at
+                                }
+                            }));
+                        }
+                        self.request("PUT", "/points?wait=true", json!({"points":points}))?;
+                    }
+                    let note_id = point_id(&(&vault, &path))?;
+                    self.request(
                     "PUT",
                     "/points?wait=true",
                     json!({"points":[{
@@ -452,8 +453,8 @@ impl Qdrant {
                             "hash":hash,"model":ollama.model,"indexed_at":indexed_at}
                     }]}),
                 )?;
-                if stale {
-                    self.request(
+                    if stale {
+                        self.request(
                         "POST",
                         "/points/delete?wait=true",
                         json!({"filter":{
@@ -464,10 +465,11 @@ impl Qdrant {
                                                 {"key":"model","match":{"value":ollama.model}}]}]
                         }}),
                     )?;
-                }
-                *changed += 1;
-                Ok(())
-            })?;
+                    }
+                    *changed += 1;
+                    Ok(())
+                },
+            )?;
             for paths in existing_notes.into_keys().collect::<Vec<_>>().chunks(256) {
                 self.request(
                     "POST",

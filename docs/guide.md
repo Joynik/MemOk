@@ -6,8 +6,9 @@ MemOk creates `~/.config/memok/config.toml` on first launch. Run `memok config p
 path or `memok config edit` to open the file in your editor.
 
 Use `memok init` for interactive setup. To configure a vault from a script, use
-`memok init --vault /absolute/path/to/vault`. Add `--check` to verify Ollama and the database. Add
-`--dry-run` to preview the configuration before saving it.
+`memok init --vault /absolute/path/to/vault`. The folder must contain `.obsidian`. Add `--check` to
+verify the configured model and database. Add `--dry-run` to preview the configuration before saving
+it.
 
 Run `memok connect CLIENT` to register MemOk. Use the following client names:
 
@@ -33,21 +34,32 @@ changing the vault list to refresh stored paths.
 If a vault name also names a folder in the primary vault, a write can have two destinations. MemOk
 rejects the write and shows both explicit paths. Check the destination before retrying.
 
+### Share notes through Git
+
+Track Markdown in Git. Keep the configuration and index local to each machine. After a pull, resolve
+any conflicts before indexing. If automatic indexing is off, call `reindex_vault` to refresh changed
+files. MemOk does not run Git commands.
+
+MemOk indexes `.md` files regardless of extension case. It skips hidden entries and folders named in
+`excluded_directories` (default `["Archive"]`). Vault scans respect `.gitignore` and `.memokignore`.
+If your vault contains a checkout under `tmp/`, add `"tmp"` to the exclusion list. Exclusions
+control scanning. Clients can still read files by explicit path.
+
 ## Configure search and indexing
 
-Run `memok reindex` for a full reindex once the configured database and Ollama are running. MCP
-clients can use `reindex_vault` to update changed files in the background. If indexing is already
-running, the command reports that immediately. Use `list_indexed_notes` to inspect indexed files or
-`memok status` to see service health and the last indexing state.
+Run `memok reindex` after setting up your search backend. MCP clients can use `reindex_vault` to
+update changed files in the background. If indexing is already running, the command reports that
+immediately. Use `list_indexed_notes` to inspect indexed files or `memok status` to see service
+health and the last indexing state.
 
 Use `search_vault` for keyword, semantic, or hybrid search. Keyword search uses the index's text
-search and can work while Ollama is unavailable. Semantic search uses the configured Ollama
-embedding model. Hybrid search combines both methods. Pass `graph_expand = true` through MCP to
-include linked notes. The `vault` filter also applies to these notes. Use an absolute vault path or
-its `@UUID` to select one of several same-named vaults. Both `graph_expand` and
-`get_note_connections` use indexed content. Changes to wikilinks appear after indexing. Use
-`simple_search` to look for literal text in the primary vault. `recent_changes` also uses the
-primary vault, which is the first configured vault.
+search and can work while Ollama is unavailable. Semantic search uses the configured embedding
+model. Hybrid search combines both methods. Pass `graph_expand = true` through MCP to include direct
+neighbors. Use `explain = true` to see the search mode and literal terms found in each preview. The
+`vault` filter also applies to linked notes. Use an absolute vault path or its `@UUID` to select one
+of several same-named vaults. Both `graph_expand` and `get_note_connections` use indexed content.
+Changes to wikilinks appear after indexing. Use `simple_search` to look for literal text in the
+primary vault. `recent_changes` also uses the primary vault, which is the first configured vault.
 
 MemOk batches rapid file changes while MCP runs. Set `auto_index = false` to index only on request.
 The default `watch_mode = "auto"` watches local folders and polls network mounts. Use
@@ -59,14 +71,130 @@ about once a second while idle. It rebuilds folder watches after configuration c
 indexing run can finish with its original settings. Write access still requires starting the server
 with `--allow-write`.
 
-### Ollama settings
+### SQLite
 
-Set these options in the `[ollama]` table.
+New configurations use SQLite and multilingual E5 Small. Run `memok init --vault /path/to/vault` and
+then `memok reindex`. SQLite uses FTS5 for keyword search and bundled sqlite-vec for cosine search.
+Keep the index beside the configuration file outside Git. Sync only the Markdown files.
+
+For text-only search, add `--embedding-model none` during initial setup. Hybrid queries then use
+FTS5 only. To switch an existing installation to the new defaults, run
+`memok migrate --backend sqlite --embedding-model local:e5-small`. Upgrades keep your settings.
+
+Use `memok migrate` to change the model of an existing SQLite index. MemOk rejects incompatible
+model changes through `init`. New SQLite files have owner-only permissions. The `status` command
+reports the configured local model without downloading weights. Use `memok init --check` with a
+configured vault to test inference.
+
+### Local models and incremental indexing
+
+FastEmbed downloads about 480 MiB for `local:e5-small` on first use, including `init --check`. After
+the download, inference runs offline. Use `--embedding-model local:minilm` for a smaller English
+model or pass the name of an installed Ollama model. Local models skip Ollama reranking.
+
+MemOk splits notes at Markdown hash headings outside code fences and subdivides long sections.
+Automatic scans and `reindex_vault` reuse vectors for identical passages under the same model,
+endpoint and dimension. A full `memok reindex` bypasses cache reads. Rebuild after replacing a model
+under the same name. Keep the index, vector cache (`embeddings.sqlite3`) and journal
+(`changes.sqlite3`) private and outside Git. Removing a note does not erase its cached vectors or
+historical paths.
+
+Use `changes` after indexing. Save `next_after` and pass it as `after` on the next call. The first
+scan reports additions. Later scans report additions, updates and removals. Intermediate edits
+between scans are invisible. Run `memok doctor` to compare live and indexed paths, detect duplicate
+content and malformed notes, and check indexed links.
+
+### Search examples
+
+- `search_vault` with `{"mode":"boolean","query":"tag:rust AND SQLite NOT legacy","folder":"Plans"}`
+  scans current Markdown. Uppercase AND, OR, NOT and quoted phrases are supported. Adjacent terms
+  imply AND. Folder filtering uses this scan without semantic ranking or graph expansion.
+- `search_facts` with `{"query":"storage","category":"decision","valid_at":"2026-12-15"}` ranks
+  individual facts. Choose `keyword`, `semantic` or `hybrid`. The first semantic or hybrid query
+  embeds matching facts on demand. Narrow large searches by vault, folder or tag.
+- Add `from:2026-12-01 until:2026-12-31` to a fact to specify inclusive validity. Both bounds are
+  optional. Undated facts match any `valid_at` date in `search_facts` and `build_context`.
+
+### Import ChatGPT and Claude exports
+
+Preview with `memok import-chats conversations.json --into Chats --dry-run`. Remove `--dry-run` to
+create Markdown files. MemOk imports user and assistant text from the active ChatGPT branch or
+Claude messages. It skips existing destinations. Check your Git and embedding settings first.
+Imported text can reach a Git remote or a configured remote embedding service.
+
+### Structured notes
+
+Run `memok reindex` once after upgrading to populate facts and links in an existing index. A note
+such as `Decisions.md` can use ordinary Markdown with optional YAML fields.
+
+```markdown
+---
+type: project
+tags: [rust]
+updated: "2026-12-01"
+---
+
+# Storage
+- [decision] database=SQLite
+- depends_on [[Storage]]
+```
+
+Pass these arguments to `build_context` to return matching decisions with source paths and lines.
+
+```json
+{"category":"decision","tag":"rust","metadata":{"type":"project"},"since":"2026-12-01","review":true}
+```
+
+- `category` selects facts. `relation` selects typed links. With both filters, a note must match
+  both. Code samples in fenced blocks do not create facts or graph links.
+- `query` matches text in facts, typed links, paths and the first 300 characters of a note. Use
+  `search_vault` to search the entire indexed text.
+- `filepath` starts at one note. Set `hops` to 0 for that note alone, or 1–5 for incoming and
+  outgoing links (default 1). MemOk skips ambiguous targets. Use `vault` to narrow the scope.
+- `since` and `until` include both endpoints. They use the YAML `updated` date (YYYY-MM-DD). Notes
+  without a valid date do not match. `stale_before` flags older dated notes.
+- `review` flags different values for the same category and key among matching facts written as
+  `key=value`. Review these differences manually. The tool does not interpret prose.
+- `limit` defaults to 10 notes (maximum 100). `max_chars` defaults to 4,000 (maximum 64,000).
+  `max_tokens` adds a conservative UTF-8 byte cap. It does not count model tokens.
+
+### Validate and edit notes
+
+Use `infer_schema` with `filepaths` (1–100 samples). It reports common fields and unique sections
+from valid samples. Pass `required_fields` and `required_sections` to `validate_note`.
+
+Read `get_file` with `{"filepath":"Decisions.md","section":"Storage","include_checksum":true}`. The
+result contains the section body and the SHA-256 checksum of the entire file. Optional `start_line`
+and `end_line` count from 1 within the selection. Set `max_chars` to limit output. Pass the checksum
+as `expected_checksum` to `edit_note`, `write_file`, `append_content` or `move_note`. If the file
+changed, read it again and review the difference. MemOk serializes MCP writers sharing a
+configuration. External editors do not take this lock.
+
+`validate_note` reads the file directly. It checks YAML, code fences, required fields and unique
+section titles. For the example above, pass the following arguments.
+
+```json
+{"filepath":"Decisions.md","required_fields":["type","updated"],"required_sections":["Storage"]}
+```
+
+Read the latest file before writing. Validation is optional and does not block a write.
+
+- `edit_note` takes `filepath`, `content` and exactly one selector. Use `find` for a unique literal
+  match or `section` for a unique heading. Replacing a section also replaces its subsections.
+- `write_file` replaces the file, adds a missing `created` date and sets `updated`. Neither
+  `edit_note` nor `append_content` automatically refreshes these dates.
+- `move_note` takes `filepath` and `destination` in one vault. The destination directory must exist
+  and the filename must be unused. The filesystem must support atomic moves without replacement.
+  Update wikilinks separately.
+
+### Embedding settings
+
+Set the model in `[ollama]` for both local and Ollama models. Only Ollama uses the service URL.
 
 | Option | Purpose | Default |
 | --- | --- | --- |
 | `url` | Ollama service URL | `http://127.0.0.1:11434` |
-| `model` | Embedding model installed in Ollama | `qwen3-embedding:0.6b` |
+| `model` | Ollama name, local model ID or SQLite `none` | `local:e5-small` |
 | `batch_size` | Maximum passages per embedding request | `16` |
 | `workers` | Concurrent embedding batches per note or concurrent reranking requests | `1` |
 | `timeout_seconds` | Timeout per Ollama request | `30` |
@@ -75,8 +203,9 @@ Set these options in the `[ollama]` table.
 
 ### Database settings
 
-Qdrant is the default. Use Qdrant 1.16 or later and set `qdrant_url` in `[index]` if the service is
-remote. MemOk records the embedding model and search profile when it creates the collection.
+SQLite is the default. For Qdrant, set `backend = "qdrant"` in `[index]`. Use Qdrant 1.16 or later
+and set `qdrant_url` in `[index]` if the service is remote. MemOk records the embedding model and
+search profile when it creates the collection.
 
 For PostgreSQL, set `backend = "postgres"` and `postgres_url` in `[index]`. Use a UTF-8 database
 with a Unicode-aware locale for non-ASCII keyword search. Install pgvector and grant the database
@@ -87,13 +216,13 @@ install extensions, enable `vector` before indexing. The PostgreSQL `search_lang
 ### Change a model or database
 
 Use `memok migrate --embedding-model MODEL` to rebuild with another embedding model. Use
-`--backend qdrant` or `--backend postgres` to change databases. Set the target service URL first.
-Add `--dry-run` to check the target and preview the changes.
+`--backend sqlite`, `--backend qdrant` or `--backend postgres` to change databases. Configure the
+service URL for remote databases first. Add `--dry-run` to check the target and preview the changes.
 
 MemOk builds a separate index and activates it after verification. The previous index stays in its
-original collection or schema. MCP picks up the active index on its next request. Use
-**Safe Rebuild** in the dashboard to replace a collection created before MemOk recorded its search
-profile.
+original SQLite file, Qdrant collection or PostgreSQL schema. MCP picks up the active index on its
+next request. Use **Safe Rebuild** in the dashboard to build a replacement index with the current
+settings.
 
 ## Operate MemOk
 
@@ -132,8 +261,8 @@ disposable PostgreSQL database with pgvector, a disposable Qdrant instance, and 
 cargo test --locked --test postgres_index -- --ignored --test-threads=1
 ```
 
-The defaults use Ollama at `http://127.0.0.1:11434` and the `all-minilm:latest` embedding model. The
-migration test also needs `qwen3-embedding:0.6b` by default. Override these values with
+The integration tests use Ollama at `http://127.0.0.1:11434` and the `all-minilm:latest` embedding
+model. The migration test also needs `qwen3-embedding:0.6b` by default. Override these values with
 `MEMOK_TEST_OLLAMA_URL`, `MEMOK_TEST_OLLAMA_MODEL`, and `MEMOK_TEST_MIGRATION_MODEL`.
 
 ## Publish releases
@@ -157,3 +286,7 @@ For a repeatable memory test, build with `cargo build --release --locked`. Run
 resident memory for separate 1, 10 and 50 MiB indexing runs. It uses temporary files and local HTTP
 substitutes for Ollama and Qdrant. It checks passage ordering and batch size. It does not measure
 database or model memory.
+
+Run `python3 tests/index_reuse.py BEFORE AFTER` with two MemOk binaries to compare incremental
+SQLite indexing. A local stub waits 1 ms per input. The script times a first scan and seven
+single-section edits, then checks stored vectors against all 100 sections in the new index.

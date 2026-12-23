@@ -164,3 +164,90 @@ fn rejects_foreign_memok_entries_and_invalid_config_without_overwriting() {
     assert!(!cli(root, &["connect", "claude-code"]).status.success());
     assert_eq!(fs::read_to_string(&config).unwrap(), "{invalid");
 }
+
+#[test]
+fn setup_rejects_invalid_model_choices_before_saving() {
+    let home = tempfile::tempdir().unwrap();
+    let vault = home.path().join("notes");
+    fs::create_dir_all(vault.join(".obsidian")).unwrap();
+    for (backend, model) in [("sqlite", "local:unknown"), ("qdrant", "none")] {
+        let result = cli(
+            home.path(),
+            &[
+                "init",
+                "--vault",
+                vault.to_str().unwrap(),
+                "--backend",
+                backend,
+                "--embedding-model",
+                model,
+            ],
+        );
+        assert!(!result.status.success());
+        assert!(!home.path().join(".config/memok/config.toml").exists());
+    }
+}
+
+#[test]
+fn new_configs_default_to_sqlite_e5_and_preserve_explicit_choices() {
+    for (backend, model) in [
+        ("sqlite", "local:e5-small"),
+        ("qdrant", "local:minilm"),
+        ("postgres", "qwen3-embedding:0.6b"),
+        ("sqlite", "none"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let vault = root.join("notes");
+        fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        let path = root.join(".config/memok/config.toml");
+        let check = || {
+            let config: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(config["index"]["backend"].as_str(), Some(backend));
+            assert_eq!(config["ollama"]["model"].as_str(), Some(model));
+        };
+        let mut args = vec!["init", "--vault", vault.to_str().unwrap()];
+        if model == "local:e5-small" {
+            assert_ok(cli(root, &["config", "path"]));
+            check();
+        } else {
+            args.extend(["--backend", backend, "--embedding-model", model]);
+        }
+        assert_ok(cli(root, &args));
+        check();
+        assert_ok(cli(root, &args[..3]));
+        check();
+    }
+}
+
+#[test]
+fn fresh_status_does_not_fetch_weights_and_init_keeps_databases_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let vault = root.join("notes");
+    fs::create_dir_all(vault.join(".obsidian")).unwrap();
+    fs::write(vault.join("one.md"), "one").unwrap();
+    let dir = root.join(".config/memok");
+    assert_ok(cli(root, &["init", "--vault", vault.to_str().unwrap()]));
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let status = assert_ok(cli(root, &["status"]));
+    assert!(status.contains("local:e5-small") && !dir.join("models").exists());
+    assert_ok(cli(root, &["init", "--embedding-model", "none"]));
+    assert_ok(cli(root, &["reindex"]));
+    for name in ["memok.sqlite3", "changes.sqlite3"] {
+        assert_eq!(
+            fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let path = dir.join("config.toml");
+    let original = fs::read(&path).unwrap();
+    let rejected = cli(root, &["init", "--embedding-model", "local:minilm"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("memok migrate"));
+    assert_eq!(fs::read(path).unwrap(), original);
+}

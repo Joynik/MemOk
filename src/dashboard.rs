@@ -211,7 +211,7 @@ impl Dashboard {
                     "limit":fields.get("limit").and_then(|value|value.parse::<i64>().ok()),
                     "min_similarity":fields.get("min_similarity").and_then(|value|value.parse::<f64>().ok())
                 });
-                match index::Search::parse(&vaults, &args)
+                match index::Search::for_config(&config, &vaults, &args)
                     .and_then(|search| index::tracked_search(&config, &search, &self.path))
                 {
                     Ok(hits) => reply(200, json!({"results":hits})),
@@ -229,6 +229,12 @@ impl Dashboard {
         };
         match path {
             "/api/ollama/start" => {
+                if !crate::ollama::uses_ollama(&config.ollama.model) {
+                    return reply(
+                        403,
+                        json!({"ok":false,"message":"Ollama is disabled for this model"}),
+                    );
+                }
                 if !local_ollama(&config.ollama.url) {
                     return reply(403, json!({"ok":false,"message":"Ollama URL is not local"}));
                 }
@@ -316,15 +322,19 @@ impl Dashboard {
 
     fn stats(&self, config: &index::Config, vaults: &Vaults) -> Value {
         let pg = config.index.backend == "postgres";
+        let local = config.ollama.model.starts_with("local:");
         let mut stats = json!({
-            "db_ok":false,"db_label":if pg {"PostgreSQL"} else {"Qdrant"},
-            "vector_label":if pg {"pgvector"} else {"Embedding model"},
-            "embedding_model":config.ollama.model,"can_start_ollama":local_ollama(&config.ollama.url),
+            "db_ok":false,"db_label":if pg {"PostgreSQL"} else if config.index.backend=="sqlite" {"SQLite"} else {"Qdrant"},
+            "vector_label":if pg {"pgvector"} else if config.index.backend=="sqlite" {"sqlite-vec"} else {"Embedding model"},
+            "local_model":local,"text_only":config.text_only(),"embedding_model":config.ollama.model,"can_start_ollama":!local && !config.text_only() && local_ollama(&config.ollama.url),
             "ollama_ok":false,"model_loaded":false,"indexed_count":0,"vault_file_count":0,
             "unindexed_count":0,"recent_notes":[],"last_indexed":null,"db_size_human":"—",
             "pg_version":"—","pgvector_version":"—","reindex_busy":self.busy()
         });
-        if let Ok(models) = self.ollama_models(&config.ollama.url) {
+        if !local
+            && !config.text_only()
+            && let Ok(models) = self.ollama_models(&config.ollama.url)
+        {
             stats["ollama_ok"] = json!(true);
             stats["model_loaded"] =
                 json!(
@@ -336,6 +346,15 @@ impl Dashboard {
                                 || name.strip_suffix(":latest")
                                     == Some(config.ollama.model.as_str()))))
                 );
+        }
+        if config.index.backend == "sqlite" {
+            if let Ok(version) = index::sqlite::check() {
+                stats["pgvector_version"] = json!(version.trim_start_matches('v'));
+                stats["pg_version"] = json!(format!("SQLite {}", rusqlite::version()));
+            }
+            if let Ok(info) = index::sqlite::path(&config.index).and_then(std::fs::metadata) {
+                stats["db_size_human"] = json!(format!("{:.1} MiB", info.len() as f64 / 1048576.));
+            }
         }
         if pg
             && let Ok((version, vector, bytes)) = index::postgres::Store::connect(&config.index)

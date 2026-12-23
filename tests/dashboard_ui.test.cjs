@@ -7,7 +7,7 @@ const { join } = require('node:path');
 const source = name => readFileSync(join(__dirname, '../src/dashboard_ui', name), 'utf8');
 const noop = () => {};
 
-async function dashboard() {
+async function dashboard({ textOnly } = {}) {
   const elements = new Map();
   function element(id) {
     return {
@@ -33,13 +33,18 @@ async function dashboard() {
     if (!elements.has(id)) elements.set(id, element(id));
     return elements.get(id);
   };
+  if (textOnly !== undefined) {
+    const mode = get('search-mode');
+    mode.options = ['hybrid', 'semantic', 'keyword'].map(value => ({ value }));
+    mode.value = 'hybrid';
+  }
   const replies = {
     '/api/health': { instance: 'test' },
     '/api/vaults': { vaults: [
       { name: 'Notes', path: '/one/Notes' },
       { name: 'Notes', path: '/two/Notes' },
     ] },
-    '/api/stats': { indexed_count: 10, matched_note_count: 6, vault_file_count: 8, recent_notes: [] },
+    '/api/stats': { text_only: textOnly, indexed_count: 10, matched_note_count: 6, vault_file_count: 8, recent_notes: [] },
   };
   let searchReply = { results: [] };
   const context = vm.createContext({
@@ -142,4 +147,12 @@ test('prune requires confirmation and reports the removed count', async () => {
   await prune();
   assert.deepEqual(calls, [['POST', 'Bearer test-token']]);
   assert.equal(get('prune-status').textContent, 'Removed: 2');
+});
+
+test('SQLite text-only mode offers only keyword search', async () => {
+  const { get } = await dashboard({ textOnly: true });
+  await new Promise(setImmediate);
+  const mode = get('search-mode');
+  assert.equal(mode.value, 'keyword');
+  assert.deepEqual(mode.options.filter(option => !option.disabled).map(option => option.value), ['keyword']);
 });

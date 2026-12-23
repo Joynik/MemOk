@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-23
+
+### Changed
+
+- New installations default to SQLite and multilingual E5 Small. Existing configurations stay
+  intact.
+
+### Added
+
+- Heading-aware indexing with vector reuse across scans and optional local FastEmbed models.
+- Partial reads, optional revision checks, schema inference and a persistent changes cursor.
+- Boolean vault scans, ranked fact search, validity dates and per-vault ignore rules.
+- Vault diagnostics and ChatGPT and Claude JSON imports with a dry run.
+- SQLite with built-in full-text and vector search, including a text-only mode without Ollama.
+- Indexed facts, typed links, filtered context with source lines and optional review flags.
+- Note validation, section edits, literal replacement and moves within a vault.
+- Search explanations and link traversal up to five hops.
+
+### Fixed
+
+- Index Markdown files regardless of extension case. Ignore wikilinks in fenced code examples.
+- Keep category and relation filters separate when reviewing facts. Reject invalid date ranges.
+- Preserve unnamed sibling sections during edits and reject overlapping text matches.
+- Stop reading SQLite context rows when the requested result limit is reached.
+
 ## 0.4.0 — 2026-12-23
 
 ### Added

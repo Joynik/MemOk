@@ -1,0 +1,242 @@
+[
+  {
+    "name": "build_context",
+    "description": "Find indexed facts, typed links and previews. Filter by exact metadata, tag, category, relation, updated dates (YYYY-MM-DD), vault or text. Optional filepath follows up to 5 hops. max_chars bounds output.",
+    "inputSchema": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "filepath": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "relation": {
+          "type": "string"
+        },
+        "vault": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string"
+        },
+        "until": {
+          "type": "string"
+        },
+        "hops": {
+          "type": "integer"
+        },
+        "max_chars": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "review": {
+          "type": "boolean",
+          "description": "Flag differing [category] key=value facts in selected notes."
+        },
+        "stale_before": {
+          "type": "string",
+          "description": "Flag notes updated before this YYYY-MM-DD date."
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Conservative byte-based token budget."
+        },
+        "valid_at": {
+          "type": "string",
+          "description": "YYYY-MM-DD within inclusive from: and until: fact bounds."
+        }
+      }
+    }
+  },
+  {
+    "name": "validate_note",
+    "description": "Check YAML, required fields and unique Markdown sections without writing.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "filepath"
+      ],
+      "properties": {
+        "filepath": {
+          "type": "string"
+        },
+        "required_sections": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "required_fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "edit_note",
+    "description": "Replace the body of one unique heading including its subsections, or replace a unique literal find string. Supply exactly one selector.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "filepath",
+        "content"
+      ],
+      "properties": {
+        "filepath": {
+          "type": "string"
+        },
+        "section": {
+          "type": "string"
+        },
+        "find": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "expected_checksum": {
+          "type": "string",
+          "description": "Reject stale file revisions. Use the checksum from get_file."
+        }
+      }
+    }
+  },
+  {
+    "name": "move_note",
+    "description": "Move or rename Markdown within one vault to an unused path in an existing directory. Links are unchanged.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "filepath",
+        "destination"
+      ],
+      "properties": {
+        "filepath": {
+          "type": "string"
+        },
+        "destination": {
+          "type": "string"
+        },
+        "expected_checksum": {
+          "type": "string",
+          "description": "Reject stale file revisions. Use the checksum from get_file."
+        }
+      }
+    }
+  },
+  {
+    "name": "infer_schema",
+    "description": "Infer common nonempty YAML fields and unique headings from example files. Pass required_fields and required_sections to validate_note.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "filepaths"
+      ],
+      "properties": {
+        "filepaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 100
+        }
+      }
+    }
+  },
+  {
+    "name": "changes",
+    "description": "List additions, updates and removals from successful vault scans. Resume using next_after.",
+    "inputSchema": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "after": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "vault": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "doctor",
+    "description": "Inspect live vault files and indexed notes for missing, stale, duplicate, malformed or unlinked targets.",
+    "inputSchema": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    }
+  },
+  {
+    "name": "search_facts",
+    "description": "Rank individual indexed facts. Embeds matching facts on demand in semantic and hybrid modes.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "folder": {
+          "type": "string"
+        },
+        "vault": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "keyword",
+            "semantic",
+            "hybrid"
+          ]
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "category": {
+          "type": "string"
+        },
+        "valid_at": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "since": {
+          "type": "string"
+        },
+        "until": {
+          "type": "string"
+        }
+      }
+    }
+  }
+]

@@ -130,11 +130,41 @@ pub(crate) fn sync_locked(
     if let Err(error) = State::save(path, "indexing", None) {
         eprintln!("memok: could not save index state: {error}");
     }
-    let result = probe(&config.ollama).and_then(|dimension| match config.index.backend.as_str() {
-        "qdrant" => Qdrant::connect(&config.index)
-            .and_then(|store| store.sync(&vaults, &config.ollama, force, dimension)),
-        "postgres" => crate::index::postgres::Store::connect(&config.index)
-            .and_then(|mut store| store.sync(&vaults, &config.ollama, force, dimension)),
+    let result = (if config.text_only() {
+        Ok(0)
+    } else {
+        probe(&config.ollama)
+    })
+    .and_then(|dimension| match config.index.backend.as_str() {
+        "sqlite" => super::sqlite::Store::connect(&config.index).and_then(|mut store| {
+            store.sync(
+                &vaults,
+                &config.ollama,
+                force,
+                dimension,
+                &mut super::Journal::Live,
+            )
+        }),
+        "qdrant" => Qdrant::connect(&config.index).and_then(|store| {
+            store.sync(
+                &vaults,
+                &config.ollama,
+                force,
+                dimension,
+                &mut super::Journal::Live,
+            )
+        }),
+        "postgres" => {
+            crate::index::postgres::Store::connect(&config.index).and_then(|mut store| {
+                store.sync(
+                    &vaults,
+                    &config.ollama,
+                    force,
+                    dimension,
+                    &mut super::Journal::Live,
+                )
+            })
+        }
         _ => Err(io::Error::other("Unknown index backend")),
     });
     let state = match &result {

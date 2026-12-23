@@ -1,4 +1,4 @@
-use crate::{index, ollama};
+use crate::index;
 use std::{
     fs,
     io::{self, IsTerminal, Write},
@@ -33,10 +33,10 @@ impl<'a> Options<'a> {
                 }
                 "--backend" if options.backend.is_none() => {
                     options.backend = Some(match args.next().map(String::as_str) {
-                        Some(backend @ ("qdrant" | "postgres")) => backend,
+                        Some(backend @ ("qdrant" | "postgres" | "sqlite")) => backend,
                         _ => {
                             return Err(io::Error::other(
-                                "Use --backend qdrant or --backend postgres",
+                                "Use --backend qdrant, postgres or sqlite",
                             ));
                         }
                     });
@@ -52,7 +52,7 @@ impl<'a> Options<'a> {
         }
         if options.model.is_none() && options.backend.is_none() {
             return Err(io::Error::other(
-                "Pass --embedding-model MODEL or --backend qdrant|postgres",
+                "Pass --embedding-model MODEL or --backend qdrant|postgres|sqlite",
             ));
         }
         Ok(options)
@@ -98,6 +98,7 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
     draft["ollama"]["model"] = value(model);
     draft["index"]["backend"] = value(backend);
     match backend {
+        "sqlite" => draft["index"]["sqlite_name"] = value(&target),
         "qdrant" => draft["index"]["qdrant_collection"] = value(&target),
         "postgres" => draft["index"]["postgres_schema"] = value(&target),
         _ => return Err(io::Error::other("Unknown index backend")),
@@ -105,9 +106,10 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
     let proposed = draft.to_string();
     let config: index::Config = toml::from_str(&proposed).map_err(io::Error::other)?;
 
+    config.validate_model()?;
     if options.dry_run {
         ensure_available(&config)?;
-        let dimension = ollama::Ollama::new(&config.ollama).dimension()?;
+        let dimension = config.dimension()?;
         let mut total = 0;
         for root in vaults.roots() {
             for note in vaults.index_notes(root)? {
@@ -149,20 +151,31 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
     let mut owns_target = false;
     let result: io::Result<usize> = (|| {
         ensure_available(&config)?;
-        let dimension = ollama::Ollama::new(&config.ollama).dimension()?;
+        let dimension = config.dimension()?;
+        if backend == "sqlite" {
+            index::sqlite::create_private(&index::sqlite::path(&config.index)?)?;
+        }
         owns_target = true;
+        let mut journal = index::Journal::Pending(Vec::new());
         let (written, verified) = match backend {
             "qdrant" => {
                 let store = index::Qdrant::connect(&config.index)?;
                 let count = store
-                    .sync(&vaults, &config.ollama, true, dimension)?
+                    .sync(&vaults, &config.ollama, true, dimension, &mut journal)?
+                    .complete()?;
+                (count, store.note_count()?)
+            }
+            "sqlite" => {
+                let mut store = index::sqlite::Store::connect(&config.index)?;
+                let count = store
+                    .sync(&vaults, &config.ollama, true, dimension, &mut journal)?
                     .complete()?;
                 (count, store.note_count()?)
             }
             "postgres" => {
                 let mut store = index::postgres::Store::connect(&config.index)?;
                 let count = store
-                    .sync(&vaults, &config.ollama, true, dimension)?
+                    .sync(&vaults, &config.ollama, true, dimension, &mut journal)?
                     .complete()?;
                 (count, store.note_count()?)
             }
@@ -196,6 +209,10 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
         file.write_all(proposed.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(io::Error::other)?;
+        // The index is active. A journal error must not remove the live index.
+        if let Err(error) = journal.publish() {
+            eprintln!("memok: journal update failed, retry on next scan: {error}");
+        }
         Ok(verified)
     })();
     let result = result.map_err(|error| {
@@ -204,6 +221,7 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
                 "qdrant" => {
                     index::Qdrant::connect(&config.index).and_then(|store| store.drop_collection())
                 }
+                "sqlite" => index::sqlite::path(&config.index).and_then(fs::remove_file),
                 "postgres" => index::postgres::Store::connect(&config.index)
                     .and_then(|mut store| store.drop_schema()),
                 _ => unreachable!("validated backend"),
@@ -231,6 +249,7 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
 fn ensure_available(config: &index::Config) -> io::Result<()> {
     let exists = match config.index.backend.as_str() {
         "qdrant" => index::Qdrant::connect(&config.index)?.exists()?,
+        "sqlite" => index::sqlite::path(&config.index)?.try_exists()?,
         "postgres" => index::postgres::Store::connect(&config.index)?.exists()?,
         _ => return Err(io::Error::other("Unknown index backend")),
     };
@@ -257,7 +276,8 @@ mod tests {
             "--yes"
         ]));
         assert!(!parse(&["--dry-run"]));
-        assert!(!parse(&["--backend", "sqlite"]));
+        assert!(parse(&["--backend", "sqlite"]));
+        assert!(!parse(&["--backend", "unknown"]));
         assert!(!parse(&["--backend", "postgres", "--backend", "qdrant"]));
         assert!(!parse(&["--embedding-model", "--yes"]));
     }

@@ -15,13 +15,31 @@
   },
   {
     "name": "get_file",
-    "description": "Read the full content of a file in the vault.",
+    "description": "Read a note, optional section body or inclusive line range within the selection. include_checksum returns JSON with the full-file revision and selected content.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "filepath": {
           "type": "string",
           "description": "File path relative to vault root"
+        },
+        "section": {
+          "type": "string"
+        },
+        "include_checksum": {
+          "type": "boolean"
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -61,6 +79,10 @@
         "content": {
           "type": "string",
           "description": "Content to append"
+        },
+        "expected_checksum": {
+          "type": "string",
+          "description": "Reject stale file revisions. Use the checksum from get_file."
         }
       },
       "required": [
@@ -82,6 +104,10 @@
         "content": {
           "type": "string",
           "description": "Full content to write"
+        },
+        "expected_checksum": {
+          "type": "string",
+          "description": "Reject stale file revisions. Use the checksum from get_file."
         }
       },
       "required": [
@@ -128,7 +154,7 @@
         },
         "hops": {
           "type": "integer",
-          "description": "How many link-hops to traverse (default: 1, max: 2)",
+          "description": "How many link-hops to traverse (default: 1, max: 5)",
           "default": 1
         }
       },

@@ -1,7 +1,7 @@
 use crate::{
     DEFAULT_CONFIG,
     clients::{self, Client},
-    index, ollama,
+    index,
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -102,38 +102,45 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
             vaults.push(vault(&input)?);
         }
         let database = prompt(
-            "Index backend",
-            config["index"]["backend"].as_str().unwrap_or("qdrant"),
-        )?;
-        config["index"]["backend"] = value(backend(&database)?);
-        let url_key = if database == "qdrant" {
-            "qdrant_url"
-        } else {
-            "postgres_url"
-        };
-        let entered = prompt("Database URL (blank to keep current URL)", "")?;
-        let url = if entered.is_empty() {
-            config["index"][url_key]
+            "Index backend (sqlite, qdrant, postgres)",
+            config["index"]["backend"]
                 .as_str()
-                .unwrap_or_default()
-                .to_owned()
-        } else {
-            entered
-        };
-        if database == "qdrant" {
-            web_url(&url)?;
-        }
-        config["index"][url_key] = value(url);
-        let ollama = prompt(
-            "Ollama URL",
-            config["ollama"]["url"].as_str().unwrap_or_default(),
+                .ok_or_else(|| io::Error::other("Expected a string for index.backend"))?,
         )?;
-        config["ollama"]["url"] = value(web_url(&ollama)?);
+        let database = backend(&database)?;
+        config["index"]["backend"] = value(database);
+        if database != "sqlite" {
+            let url_key = if database == "qdrant" {
+                "qdrant_url"
+            } else {
+                "postgres_url"
+            };
+            let entered = prompt("Database URL (blank to keep current URL)", "")?;
+            let url = if entered.is_empty() {
+                config["index"][url_key]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                entered
+            };
+            if database == "qdrant" {
+                web_url(&url)?;
+            }
+            config["index"][url_key] = value(url);
+        }
         config["ollama"]["model"] = value(prompt(
-            "Embedding model",
+            "Embedding model (Ollama name, local:minilm, local:e5-small or SQLite none)",
             config["ollama"]["model"].as_str().unwrap_or_default(),
         )?);
-        if database != "qdrant" {
+        if crate::ollama::uses_ollama(config["ollama"]["model"].as_str().unwrap_or_default()) {
+            let ollama = prompt(
+                "Ollama URL",
+                config["ollama"]["url"].as_str().unwrap_or_default(),
+            )?;
+            config["ollama"]["url"] = value(web_url(&ollama)?);
+        }
+        if database == "postgres" {
             config["index"]["search_language"] = value(prompt(
                 "PostgreSQL search language",
                 config["index"]["search_language"]
@@ -156,7 +163,7 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
             "",
         )?;
         update_exclusions(&mut config, &archive)?;
-        check = yes("Check Ollama and the database now?")?;
+        check = yes("Check the embedding model and database now?")?;
         for client in Client::ALL {
             if yes(&format!("Connect {client}?"))? {
                 clients.push((
@@ -189,8 +196,12 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
     let configured_count = configured.len();
     let text = config.to_string();
     let settings: index::Config = toml::from_str(&text).map_err(io::Error::other)?;
+    settings.validate_model()?;
+    if settings.index.backend == "sqlite" {
+        index::sqlite::check_profile(&settings.index, &settings.ollama.model)?;
+    }
     if check {
-        let dimension = ollama::Ollama::new(&settings.ollama).dimension()?;
+        let dimension = settings.dimension()?;
         if settings.index.backend == "postgres" {
             let (_, extension, _) = index::postgres::Store::connect(&settings.index)?.versions()?;
             if extension.is_none() {
@@ -198,10 +209,16 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
                     "PostgreSQL is reachable. Enable the vector extension before indexing if the MemOk role cannot install it."
                 );
             }
+        } else if settings.index.backend == "sqlite" {
+            index::sqlite::check()?;
         } else {
             let _ = index::Qdrant::connect(&settings.index)?.exists()?;
         }
-        println!("Ollama returned {dimension} embedding dimensions; database reached");
+        if settings.text_only() {
+            println!("SQLite ready for text search")
+        } else {
+            println!("Model returned {dimension} embedding dimensions; database reached");
+        }
     }
     if dry_run {
         println!(
@@ -209,6 +226,7 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
             configured_count, settings.index.backend
         );
     } else if old.as_deref() != Some(text.as_str()) {
+        crate::config_directory(path)?;
         clients::replace_config(path, old.as_deref(), &text)?;
         println!("Saved {}", path.display());
     }
@@ -234,9 +252,10 @@ fn argument<'a>(option: &str, argument: Option<&'a String>) -> io::Result<&'a st
 
 fn backend(input: &str) -> io::Result<&str> {
     match input {
+        "sqlite" => Ok("sqlite"),
         "qdrant" => Ok("qdrant"),
         "postgres" | "postgresql" => Ok("postgres"),
-        _ => Err(io::Error::other("Choose qdrant or postgres")),
+        _ => Err(io::Error::other("Choose qdrant, postgres or sqlite")),
     }
 }
 

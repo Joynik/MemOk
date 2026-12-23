@@ -1,10 +1,10 @@
 use crate::{
-    index::{Hit, IndexedNote, Search, Settings, SyncReport, passages, sync_notes, sync_vaults},
+    index::{Hit, IndexedNote, Search, Settings, SyncReport, passages, sync_vaults},
     ollama,
     vault::Vaults,
 };
 use postgres::{Client, error::SqlState};
-use sha2::{Digest, Sha256};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -137,6 +137,7 @@ impl Store {
         settings: &ollama::Settings,
         force: bool,
         dimension: usize,
+        journal: &mut super::Journal,
     ) -> io::Result<SyncReport> {
         let locked: bool = self
             .client
@@ -149,7 +150,7 @@ impl Store {
                 "PostgreSQL index already running",
             ));
         }
-        let result = self.sync_locked(vaults, settings, force, dimension);
+        let result = self.sync_locked(vaults, settings, force, dimension, journal);
         let unlock = self
             .client
             .execute("SELECT pg_advisory_unlock($1)", &[&INDEX_LOCK])
@@ -163,8 +164,9 @@ impl Store {
         settings: &ollama::Settings,
         force: bool,
         dimension: usize,
+        journal: &mut super::Journal,
     ) -> io::Result<SyncReport> {
-        let ollama = ollama::Ollama::new(settings);
+        let mut encoder = super::encoder::Encoder::new(settings, dimension, force);
         let dimension = i32::try_from(dimension).map_err(io::Error::other)?;
         self.initialize(&settings.model, dimension)?;
         Ok(sync_vaults(vaults, |root, vault, changed| {
@@ -182,14 +184,13 @@ impl Store {
                 .map(|row| (row.get(0), (row.get(1), row.get(2))))
                 .collect();
             let previously_indexed = !existing.is_empty();
-            sync_notes(vaults, root, previously_indexed, |path, body| {
-                let hash = Sha256::digest(body.as_bytes());
+            journal.tracked_notes(vaults, root, previously_indexed, |path, body, hash| {
                 let graph = || {
                     serde_json::to_string(&crate::index::GraphNote::from(body))
                         .map_err(io::Error::other)
                 };
                 if let Some((previous, missing_graph)) = existing.remove(path)
-                    && previous == hash.as_slice()
+                    && previous.as_slice() == hash
                     && !force
                 {
                     if missing_graph {
@@ -216,7 +217,7 @@ impl Store {
                     ON CONFLICT (vault,path) DO UPDATE SET body = excluded.body,
                         hash = excluded.hash, graph = excluded.graph, lexemes = excluded.lexemes, indexed_at = now()",
                     ),
-                    &[&vault, &path, &body, &hash.as_slice(), &self.language, &graph()?],
+                    &[&vault, &path, &body, &hash, &self.language, &graph()?],
                 )
                 .map_err(db)?;
                 tx.execute(
@@ -231,7 +232,7 @@ impl Store {
                     VALUES ($1,$2,$3,$4,$5::text::vector,setweight(to_tsvector($6::text::regconfig,$4),'A')
                         || setweight(to_tsvector('simple',$4),'B'))")).map_err(db)?;
                 for (start, batch) in parts.chunks(super::PASSAGE_BATCH).enumerate() {
-                    let vectors = ollama.embed_passages(batch)?;
+                    let vectors = encoder.encode(batch)?;
                     if vectors
                         .iter()
                         .any(|vector| vector.len() != dimension as usize)

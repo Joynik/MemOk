@@ -33,6 +33,10 @@ fn default_rerank_candidates() -> usize {
     20
 }
 
+pub fn uses_ollama(model: &str) -> bool {
+    model != "none" && !model.starts_with("local:")
+}
+
 pub struct Ollama<'a> {
     settings: &'a Settings,
     http: ureq::Agent,
@@ -87,7 +91,7 @@ impl<'a> Ollama<'a> {
         let batches: Vec<_> = passages
             .chunks(self.settings.batch_size.clamp(1, 256))
             .collect();
-        if self.settings.workers <= 1 {
+        if self.settings.workers <= 1 || !uses_ollama(&self.settings.model) {
             return batches
                 .into_iter()
                 .try_fold(Vec::new(), |mut vectors, batch| {
@@ -111,6 +115,9 @@ impl<'a> Ollama<'a> {
             .iter()
             .map(|text| if text.trim().is_empty() { " " } else { *text })
             .collect();
+        if !uses_ollama(&self.settings.model) {
+            return self.embed(&texts, false);
+        }
         self.embed(&texts, false).or_else(|error| {
             if texts.len() == 1 {
                 return Err(error);
@@ -129,11 +136,20 @@ impl<'a> Ollama<'a> {
         if inputs.is_empty() {
             return Ok(vec![]);
         }
-        let url = format!("{}/api/embed", self.settings.url.trim_end_matches('/'));
+
         let inputs: Vec<_> = inputs
             .iter()
             .map(|text| model_input(text, &self.settings.model, query))
             .collect();
+        if !uses_ollama(&self.settings.model) {
+            return validate(
+                Embeddings {
+                    embeddings: crate::local_model::embed(&self.settings.model, &inputs)?,
+                },
+                inputs.len(),
+            );
+        }
+        let url = format!("{}/api/embed", self.settings.url.trim_end_matches('/'));
         let mut delay = Duration::from_secs(1);
         for attempt in 0..3 {
             let result = self
@@ -193,7 +209,7 @@ fn validate(response: Embeddings, count: usize) -> io::Result<Vec<Vec<f32>>> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Ollama returned invalid embeddings",
+            "Model returned invalid embeddings",
         ));
     }
     Ok(vectors)
@@ -201,6 +217,9 @@ fn validate(response: Embeddings, count: usize) -> io::Result<Vec<Vec<f32>>> {
 
 fn model_input(text: &str, model: &str, query: bool) -> String {
     let input: String = text.chars().take(2000).collect();
+    if model == "local:e5-small" {
+        return format!("{}: {input}", if query { "query" } else { "passage" });
+    }
     match (model.split(':').next(), query) {
         (Some("nomic-embed-text-v2-moe"), true) => format!("search_query: {input}"),
         (Some("nomic-embed-text-v2-moe"), false) => format!("search_document: {input}"),

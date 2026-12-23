@@ -102,6 +102,7 @@ impl Worker {
                 let mut wait = Duration::ZERO;
                 let mut automatic = false;
                 let mut previous = None;
+                let mut local_dimension: Option<(String, usize)> = None;
                 let mut watcher = None;
                 #[cfg(target_os = "macos")]
                 let mut notice = Some(None);
@@ -157,8 +158,19 @@ impl Worker {
                     let lock = reservation.map_or_else(|| index::lock(&path), Ok);
                     let result = lock.and_then(|_lock| {
                         index::sync_locked(&path, false, background, |settings| {
+                            if settings.model.starts_with("local:") {
+                                if let Some((name, dim)) = &local_dimension
+                                    && name == &settings.model
+                                {
+                                    return Ok(*dim);
+                                }
+                                let dim = crate::ollama::Ollama::new(settings).dimension()?;
+                                local_dimension = Some((settings.model.clone(), dim));
+                                return Ok(dim);
+                            }
                             #[cfg(target_os = "macos")]
                             if background
+                                && crate::ollama::uses_ollama(&settings.model)
                                 && let Some(cancel) = &mut notice
                                 && cancel.is_none()
                             {
