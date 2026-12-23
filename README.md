@@ -46,7 +46,7 @@ Leave write access off unless you want the assistant to edit files.
 
 ## Learn more
 
-- [Connect Codex, Claude, OpenCode or Pi](docs/guide.md#set-up-vaults-and-clients)
+- [Connect Codex, Claude, OpenCode, Pi or Antigravity](docs/guide.md#set-up-vaults-and-clients)
 - [Choose a search model or database](docs/guide.md#configure-search-and-indexing)
 - [Bring in ChatGPT and Claude conversations](docs/guide.md#import-chatgpt-and-claude-exports)
 - [Install from source and explore commands and tools](docs/reference.md)

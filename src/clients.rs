@@ -20,27 +20,38 @@ pub enum Client {
     ClaudeDesktop,
     OpenCode,
     Pi,
+    Antigravity,
 }
 
 impl Client {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Codex,
         Self::ClaudeCode,
         Self::ClaudeDesktop,
         Self::OpenCode,
         Self::Pi,
+        Self::Antigravity,
     ];
 
     pub fn parse(name: &str) -> io::Result<Self> {
-        match name {
-            "codex" => Ok(Self::Codex),
-            "claude-code" => Ok(Self::ClaudeCode),
-            "claude-desktop" => Ok(Self::ClaudeDesktop),
-            "opencode" => Ok(Self::OpenCode),
-            "pi" => Ok(Self::Pi),
-            _ => Err(io::Error::other(
-                "Choose codex, claude-code, claude-desktop, opencode, or pi",
-            )),
+        Self::ALL
+            .into_iter()
+            .find(|client| client.id() == name)
+            .ok_or_else(|| {
+                io::Error::other(
+                    "Choose codex, claude-code, claude-desktop, opencode, pi, or antigravity",
+                )
+            })
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude-code",
+            Self::ClaudeDesktop => "claude-desktop",
+            Self::OpenCode => "opencode",
+            Self::Pi => "pi",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -78,6 +89,7 @@ impl Client {
                     }
                 }
             }
+            Self::Antigravity => home.join(".gemini/config/mcp_config.json"),
             Self::Pi => std::env::var_os("PI_CODING_AGENT_DIR")
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
@@ -86,21 +98,29 @@ impl Client {
         })
     }
 
-    pub fn apply(self, write: Option<bool>, dry_run: bool) -> io::Result<()> {
+    pub fn apply(self, write: Option<bool>, full: bool, dry_run: bool) -> io::Result<()> {
         let path = self.path()?;
         let existing = read_config(&path)?;
         if write.is_none() && existing.is_none() {
             return Ok(());
         }
-        let binary = std::env::current_exe()?;
+        let full = if matches!(self, Self::Codex) && write.is_some() {
+            codex_mode(existing.as_deref(), full)?
+        } else {
+            full
+        };
+        let binary = registration_binary(std::env::current_exe()?);
         let binary = binary
             .to_str()
             .ok_or_else(|| io::Error::other("MemOk executable path must be UTF-8"))?;
-        let args = if write == Some(true) {
-            &["run", "--allow-write"][..]
-        } else {
-            &["run"][..]
-        };
+        let mut argv = vec!["run"];
+        if full {
+            argv.push("--full");
+        }
+        if write == Some(true) {
+            argv.push("--allow-write");
+        }
+        let args = argv.as_slice();
         let changed = match self {
             Self::Codex => update_toml(
                 existing.as_deref().unwrap_or(""),
@@ -144,6 +164,7 @@ impl fmt::Display for Client {
             Self::ClaudeDesktop => "Claude Desktop",
             Self::OpenCode => "OpenCode",
             Self::Pi => "Pi",
+            Self::Antigravity => "Antigravity",
         })
     }
 }
@@ -183,14 +204,90 @@ pub fn replace_config(path: &Path, original: Option<&str>, text: &str) -> io::Re
     Ok(())
 }
 
-fn ours(command: Option<&str>, args: Option<Vec<&str>>) -> bool {
-    command.is_some_and(|command| {
-        Path::new(command)
-            .file_name()
-            .is_some_and(|name| name == NAME)
-    }) && args
-        .as_deref()
-        .is_some_and(|args| matches!(args, ["run"] | ["run", "--allow-write"]))
+// A Homebrew upgrade removes the versioned Cellar directory. Only use
+// the prefix link when it resolves to this exact executable.
+fn registration_binary(binary: PathBuf) -> PathBuf {
+    if let Some(cellar) = binary.ancestors().nth(4)
+        && cellar.ends_with("Cellar")
+        && binary.ends_with("bin/memok")
+        && let Some(prefix) = cellar.parent()
+    {
+        let link = prefix.join("bin/memok");
+        if let (Ok(target), Ok(current)) = (link.canonicalize(), binary.canonicalize())
+            && target == current
+        {
+            return link;
+        }
+    }
+    binary
+}
+
+fn codex_mode(source: Option<&str>, full: bool) -> io::Result<bool> {
+    let Some(source) = source else {
+        return Ok(full);
+    };
+    let doc = source
+        .parse::<toml::Table>()
+        .map_err(|_| io::Error::other("Cannot verify Codex tool policies"))?;
+    let Some(entry) = doc.get("mcp_servers").and_then(|v| v.get(NAME)) else {
+        return Ok(full);
+    };
+    let filters = ["disabled_tools", "enabled_tools"]
+        .into_iter()
+        .filter_map(|key| entry.get(key)?.as_array())
+        .flatten()
+        .filter_map(|v| v.as_str());
+    let rules = entry
+        .get("tools")
+        .and_then(|v| v.as_table())
+        .into_iter()
+        .flat_map(|table| table.keys().map(String::as_str));
+    let mut individual = full;
+    let mut grouped = false;
+    for name in filters.chain(rules) {
+        if matches!(name, "memok_read" | "memok_write") {
+            grouped = true;
+        } else if crate::mcp::group(name).is_some() {
+            individual = true;
+        }
+    }
+    if grouped && individual {
+        return Err(io::Error::other(
+            "Codex tool rules mix compact groups and individual operations. Choose one tool mode.",
+        ));
+    }
+    Ok(individual)
+}
+
+// Existing registrations may predate compact mode.
+pub fn codex_individual_tools(full: bool) -> io::Result<bool> {
+    let source = read_config(&Client::Codex.path()?)?;
+    codex_mode(source.as_deref(), full)
+}
+
+#[test]
+fn codex_group_policies_must_not_be_bypassed_by_switching_modes() {
+    let grouped = "[mcp_servers.memok]\ndisabled_tools=['memok_write','search_vault']";
+    assert!(!codex_mode(Some(grouped), false).unwrap());
+    assert!(codex_mode(Some(grouped), true).is_err());
+    assert!(
+        codex_mode(
+            Some("[mcp_servers.memok]\ndisabled_tools=['memok_write','list_files']"),
+            false
+        )
+        .is_err()
+    );
+}
+
+fn ours(binary: &str, command: Option<&str>, args: Option<&[&str]>) -> bool {
+    let Some(["run", flags @ ..]) = args else {
+        return false;
+    };
+    command.is_some_and(|cmd| {
+        cmd == binary || Path::new(cmd).file_name().is_some_and(|name| name == NAME)
+    }) && flags
+        .iter()
+        .all(|flag| matches!(*flag, "--full" | "--allow-write"))
 }
 
 fn update_toml(source: &str, binary: &str, args: &[&str], add: bool) -> io::Result<Option<String>> {
@@ -218,7 +315,7 @@ fn update_toml(source: &str, binary: &str, args: &[&str], add: bool) -> io::Resu
                     .map(|arg| arg.as_str())
                     .collect::<Option<Vec<_>>>()
             });
-        if !ours(command, current_args.clone()) {
+        if !ours(binary, command, current_args.as_deref()) {
             if !add {
                 return Ok(None);
             }
@@ -307,7 +404,7 @@ fn update_json(
                     .and_then(|args| args.iter().map(Value::as_str).collect::<Option<Vec<_>>>()),
             )
         };
-        if !ours(old_binary, old_args.clone()) {
+        if !ours(binary, old_binary, old_args.as_deref()) {
             if !add {
                 return Ok(None);
             }
@@ -355,42 +452,35 @@ fn set_json(object: &jsonc_parser::cst::CstObject, key: &str, value: CstInputVal
     }
 }
 
-pub fn connect(args: &[String]) -> io::Result<()> {
-    let (client, options) = args
-        .split_first()
-        .ok_or_else(|| io::Error::other("Pass an MCP client name"))?;
-    if options
-        .iter()
-        .any(|arg| !matches!(arg.as_str(), "--allow-write" | "--dry-run"))
-    {
-        return Err(io::Error::other(
-            "Use connect CLIENT [--allow-write] [--dry-run]",
-        ));
-    }
-    Client::parse(client)?.apply(
-        Some(options.iter().any(|arg| arg == "--allow-write")),
-        options.iter().any(|arg| arg == "--dry-run"),
-    )
-}
-
-pub fn disconnect(args: &[String]) -> io::Result<()> {
-    let dry_run = args.iter().any(|arg| arg == "--dry-run");
-    let names: Vec<_> = args.iter().filter(|arg| *arg != "--dry-run").collect();
-    match names.as_slice() {
-        [] => {
-            let mut errors = Vec::new();
-            for client in Client::ALL {
-                if let Err(error) = client.apply(None, dry_run) {
-                    errors.push(format!("{client}: {error}"));
-                }
-            }
-            if errors.is_empty() {
-                Ok(())
-            } else {
-                Err(io::Error::other(errors.join("\n")))
-            }
+pub fn register(args: &[String], connect: bool) -> io::Result<()> {
+    let mut target = None;
+    let mut full = false;
+    let mut write = false;
+    let mut dry = false;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry = true,
+            "--full" if connect => full = true,
+            "--allow-write" if connect => write = true,
+            name if target.is_none() && !name.starts_with('-') => target = Some(name),
+            _ => return Err(io::Error::other("Invalid client or flag. See memok help")),
         }
-        [name] => Client::parse(name)?.apply(None, dry_run),
-        _ => Err(io::Error::other("Use disconnect [CLIENT] [--dry-run]")),
+    }
+    let access = connect.then_some(write);
+    match target {
+        None if connect => return Err(io::Error::other("Pass an MCP client name or all")),
+        Some("all") | None => {}
+        Some(name) => return Client::parse(name)?.apply(access, full, dry),
+    }
+    let mut errors = Vec::new();
+    for client in Client::ALL {
+        if let Err(error) = client.apply(access, full, dry) {
+            errors.push(format!("{client}: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(errors.join("\n")))
     }
 }

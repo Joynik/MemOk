@@ -109,6 +109,14 @@ const COMMANDS: &[Command] = &[
         ],
     ),
     (
+        &["skill", "install"],
+        ["Install agent skill", "Установить скилл"],
+        [
+            "Install in ~/.agents/skills/memok.",
+            "Установить в ~/.agents/skills/memok.",
+        ],
+    ),
+    (
         &["status"],
         ["Service status", "Состояние сервиса"],
         [
@@ -420,7 +428,8 @@ pub fn choose(path: &Path) -> io::Result<Option<Vec<String>>> {
     match command {
         [] => return Ok(None),
         ["connect"] | ["disconnect"] => {
-            let clients = ["codex", "claude-code", "claude-desktop", "opencode", "pi"];
+            let mut clients = crate::clients::Client::ALL.map(|c| c.to_string()).to_vec();
+            clients.push(prefs.t(["All clients", "Все клиенты"]).into());
             let Some(client) = select(
                 prefs.t(["Choose an MCP client", "Выберите клиент MCP"]),
                 &clients,
@@ -428,7 +437,37 @@ pub fn choose(path: &Path) -> io::Result<Option<Vec<String>>> {
             else {
                 return Ok(None);
             };
-            args.push(clients[client].into());
+            args.push(
+                crate::clients::Client::ALL
+                    .get(client)
+                    .map_or("all", |c| c.id())
+                    .into(),
+            );
+            if command == ["connect"] {
+                let Some(mode) = select(
+                    prefs.t(["MCP tools", "Инструменты MCP"]),
+                    &[prefs.t(["Compact", "Лёгкий"]), prefs.t(["Full", "Полный"])],
+                )?
+                else {
+                    return Ok(None);
+                };
+                if mode == 1 {
+                    args.push("--full".into());
+                }
+                let Some(access) = select(
+                    prefs.t(["Access", "Доступ"]),
+                    &[
+                        prefs.t(["Read only", "Только чтение"]),
+                        prefs.t(["Read and write", "Чтение и запись"]),
+                    ],
+                )?
+                else {
+                    return Ok(None);
+                };
+                if access == 1 {
+                    args.push("--allow-write".into());
+                }
+            }
         }
         ["migrate"] => args.extend([
             "--embedding-model".into(),

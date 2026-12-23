@@ -271,7 +271,7 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
     }
     let mut errors = Vec::new();
     for (client, write) in clients {
-        if let Err(error) = client.apply(Some(write), dry_run) {
+        if let Err(error) = client.apply(Some(write), false, dry_run) {
             errors.push(format!("{client}: {error}"));
         }
     }

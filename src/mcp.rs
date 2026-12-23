@@ -7,7 +7,9 @@ fn settings(path: &Path) -> io::Result<(Vaults, Option<index::Config>)> {
     crate::config::parse(&std::fs::read_to_string(path)?)
 }
 
-pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
+pub fn serve(allow_write: bool, mut full: bool, path: &Path) -> io::Result<()> {
+    let catalog = std::cell::OnceCell::new();
+    let indexed_tools = || catalog.get_or_init(|| tools(allow_write, true));
     let control = crate::runtime::Control::mcp(path)?;
     control.handle_mcp_stop(path.to_owned())?;
     crate::runtime::log(path, false, "MCP server started");
@@ -35,6 +37,12 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
         let params = &request["params"];
         let result = match method.unwrap_or_default() {
             "initialize" => {
+                if params["clientInfo"]["name"]
+                    .as_str()
+                    .is_some_and(|name| name.to_ascii_lowercase().contains("codex"))
+                {
+                    full = crate::clients::codex_individual_tools(full)?;
+                }
                 let supported = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
                 let version = params["protocolVersion"]
                     .as_str()
@@ -47,7 +55,9 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
             }
             "ping" => json!({}),
             "tools/list" => match settings(path) {
-                Ok((_, config)) => json!({"tools": tools(allow_write, config.is_some())}),
+                Ok((_, None)) => json!({"tools":tools(allow_write,false)}),
+                Ok((_, Some(_))) if full => json!({"tools":indexed_tools()}),
+                Ok((_, Some(_))) => json!({"tools":compact(indexed_tools())}),
                 Err(err) => {
                     send(&mut output, &error(id, -32603, &err.to_string()))?;
                     continue;
@@ -55,31 +65,47 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
             },
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
-                let result = if is_write(name) && !allow_write {
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Write access is disabled",
-                    ))
-                } else {
-                    settings(path).and_then(|(vaults, config)| match (name, config.as_ref()) {
-                        ("get_file", current) => vaults.get_file(&params["arguments"], current),
+                let result = settings(path).and_then(|(vaults, config)| {
+                    let mut args = &params["arguments"];
+                    let mut name = name;
+                    if !full && config.is_some() && matches!(name, "memok_read" | "memok_write") {
+                        let operation = args["operation"].as_str().unwrap_or_default();
+                        let tool = indexed_tools()
+                            .iter()
+                            .find(|tool| {
+                                tool["name"] == operation && group(operation) == Some(name)
+                            })
+                            .ok_or_else(|| io::Error::other("Unknown or unavailable operation"))?;
+                        let Some(input) = args.get("arguments") else {
+                            return serde_json::to_string(tool).map_err(io::Error::other);
+                        };
+                        if !input.is_object() {
+                            return Err(io::Error::other("Expected an arguments object"));
+                        }
+                        name = operation;
+                        args = input;
+                    }
+                    if is_write(name) && !allow_write {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Write access is disabled",
+                        ));
+                    }
+                    match (name, config.as_ref()) {
+                        ("get_file", current) => vaults.get_file(args, current),
                         ("search_vault", Some(current)) => {
-                            index::search(current, &vaults, &params["arguments"], path)
+                            index::search(current, &vaults, args, path)
                         }
-                        ("recall_memory", Some(_)) => {
-                            crate::memory::access(&vaults, &params["arguments"], false)
-                        }
+                        ("recall_memory", Some(_)) => crate::memory::access(&vaults, args, false),
                         ("doctor", Some(current)) => index::doctor(current, &vaults),
                         ("search_facts", Some(current)) => {
-                            index::search_facts(current, &vaults, &params["arguments"])
+                            index::search_facts(current, &vaults, args)
                         }
-                        ("changes", Some(_)) => index::changes(&vaults, &params["arguments"]),
-                        ("build_context", Some(current)) => {
-                            index::context(current, &vaults, &params["arguments"])
-                        }
+                        ("changes", Some(_)) => index::changes(&vaults, args),
+                        ("build_context", Some(current)) => index::context(current, &vaults, args),
                         ("list_indexed_notes", Some(current)) => index::list(current, &vaults),
                         ("get_note_connections", current) => {
-                            index::connections(current, &vaults, &params["arguments"])
+                            index::connections(current, &vaults, args)
                         }
                         ("reindex_vault", Some(_)) if vaults.roots().is_empty() => {
                             Ok("No vault configured. Set vaults in config.toml.".into())
@@ -92,16 +118,16 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
                                 .open(path.with_file_name("write.lock"))?;
                             guard.lock()?;
                             if name == "search_feedback" && config.is_some() {
-                                index::rate(&vaults, &params["arguments"], path)
+                                index::rate(&vaults, args, path)
                             } else if name == "remember" && config.is_some() {
-                                crate::memory::access(&vaults, &params["arguments"], true)
+                                crate::memory::access(&vaults, args, true)
                             } else {
-                                vaults.call(name, &params["arguments"])
+                                vaults.call(name, args)
                             }
                         }
-                        _ => vaults.call(name, &params["arguments"]),
-                    })
-                };
+                        _ => vaults.call(name, args),
+                    }
+                });
                 match result {
                     Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
                     Err(error) => json!({
@@ -196,4 +222,68 @@ fn tools(allow_write: bool, indexed: bool) -> Vec<Value> {
     }
     tools.retain(|tool| allow_write || !is_write(tool["name"].as_str().unwrap_or_default()));
     tools
+}
+
+// The same classification drives discovery and dispatch. Keep read and write
+// operations separate so a read-only tool can never invoke a writer.
+pub(crate) fn group(name: &str) -> Option<&'static str> {
+    match name {
+        "search_vault" | "get_file" | "recall_memory" | "remember" | "edit_note" => None,
+        _ if is_write(name) => Some("memok_write"),
+        _ => Some("memok_read"),
+    }
+}
+
+fn compact(catalog: &[Value]) -> Vec<Value> {
+    let mut core = Vec::with_capacity(7);
+    let mut read = Vec::new();
+    let mut write = Vec::new();
+    for tool in catalog {
+        let name = tool["name"].as_str().expect("tool name");
+        match group(name) {
+            None => core.push(tool.clone()),
+            Some("memok_read") => read.push(name),
+            Some(_) => write.push(name),
+        }
+    }
+    for (name, operations) in [("memok_read", read), ("memok_write", write)] {
+        if !operations.is_empty() {
+            core.push(json!({"name":name,"description":"Omit arguments to see the operation schema. Supply arguments (even {}) to execute.","inputSchema":{"type":"object","required":["operation"],"properties":{"operation":{"type":"string","enum":operations},"arguments":{"type":"object"}}}}));
+        }
+    }
+    core
+}
+
+#[test]
+fn compact_catalog_preserves_each_permitted_operation_once() {
+    use std::collections::BTreeSet;
+    for write in [false, true] {
+        let full = tools(write, true);
+        let compact = compact(&full);
+        let mut exposed = BTreeSet::new();
+        for entry in &compact {
+            let name = entry["name"].as_str().unwrap();
+            if matches!(name, "memok_read" | "memok_write") {
+                for op in entry["inputSchema"]["properties"]["operation"]["enum"]
+                    .as_array()
+                    .unwrap()
+                {
+                    let op = op.as_str().unwrap();
+                    assert_eq!(is_write(op), name == "memok_write");
+                    assert!(exposed.insert(op));
+                }
+            } else {
+                assert!(full.contains(entry));
+                assert!(exposed.insert(name));
+            }
+        }
+        assert_eq!(
+            exposed,
+            full.iter().map(|t| t["name"].as_str().unwrap()).collect()
+        );
+        assert!(
+            serde_json::to_vec(&compact).unwrap().len() * 2
+                < serde_json::to_vec(&full).unwrap().len()
+        );
+    }
 }

@@ -17,6 +17,7 @@ mod release;
 mod runtime;
 mod search_metrics;
 mod setup;
+mod skill;
 mod summary;
 mod text;
 mod vault;
@@ -31,9 +32,11 @@ const HELP: &str = "\
 MemOk
 
   memok init [--vault PATH] [--backend qdrant|postgres|sqlite] [--embedding-model MODEL] [--check] [--dry-run]
-  memok connect CLIENT [--allow-write] [--dry-run]
-  memok disconnect [CLIENT] [--dry-run]
-  memok run [--allow-write]
+  memok connect CLIENT|all [--allow-write] [--full] [--dry-run]
+  memok disconnect [CLIENT|all] [--dry-run]
+  Clients: codex, claude-code, claude-desktop, opencode, pi, antigravity
+  memok skill install [--dry-run]
+  memok run [--allow-write] [--full]
   memok stop
   memok status
   memok vaults
@@ -139,8 +142,10 @@ fn run() -> io::Result<()> {
     }
     match args.as_slice() {
         [command, rest @ ..] if command == "init" => return setup::run(&path, rest),
-        [command, rest @ ..] if command == "connect" => return clients::connect(rest),
-        [command, rest @ ..] if command == "disconnect" => return clients::disconnect(rest),
+        [command, rest @ ..] if matches!(command.as_str(), "connect" | "disconnect") => {
+            return clients::register(rest, command == "connect");
+        }
+        [command, rest @ ..] if command == "skill" => return skill::install(rest),
         _ => create_config(&path)?,
     }
 
@@ -153,9 +158,16 @@ fn run() -> io::Result<()> {
         [arg] if matches!(arg.as_str(), "version" | "-v" | "-V") => release::report(false),
         [arg] if arg == "update" => release::report(true),
         [command, rest @ ..]
-            if command == "run" && (rest.is_empty() || rest == ["--allow-write"]) =>
+            if command == "run"
+                && rest
+                    .iter()
+                    .all(|f| matches!(f.as_str(), "--full" | "--allow-write")) =>
         {
-            mcp::serve(!rest.is_empty(), &path)?;
+            mcp::serve(
+                rest.iter().any(|f| f == "--allow-write"),
+                rest.iter().any(|f| f == "--full"),
+                &path,
+            )?;
         }
         [command] if command == "dashboard" => runtime::dashboard_start(&path, true, false)?,
         [command, action] if command == "dashboard" && action == "--no-open" => {

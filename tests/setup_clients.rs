@@ -251,3 +251,156 @@ fn fresh_status_does_not_fetch_weights_and_init_keeps_databases_private() {
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("memok migrate"));
     assert_eq!(fs::read(path).unwrap(), original);
 }
+
+#[test]
+fn bulk_client_registration_is_explicit_and_reversible() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let path = root.join(".gemini/config/mcp_config.json");
+    assert_ok(cli(root, &["connect", "all", "--dry-run"]));
+    assert!(!path.exists());
+    assert_ok(cli(root, &["connect", "all", "--full", "--allow-write"]));
+    for file in [
+        ".claude.json",
+        ".pi/agent/mcp.json",
+        ".gemini/config/mcp_config.json",
+    ] {
+        assert_eq!(
+            read_json(&root.join(file))["mcpServers"]["memok"]["args"],
+            json!(["run", "--full", "--allow-write"])
+        );
+    }
+    assert!(
+        fs::read_to_string(root.join(".codex/config.toml"))
+            .unwrap()
+            .contains("--full")
+    );
+    assert!(
+        read_json(&root.join(".config/opencode/opencode.json"))["mcp"]["memok"]["command"]
+            .to_string()
+            .contains("--full")
+    );
+    assert_ok(cli(root, &["connect", "antigravity"]));
+    assert_eq!(
+        read_json(&path)["mcpServers"]["memok"]["args"],
+        json!(["run"])
+    );
+    assert_ok(cli(root, &["disconnect", "all"]));
+    assert!(read_json(&path)["mcpServers"].get("memok").is_none());
+    assert!(!root.join(".agents").exists());
+}
+
+#[test]
+fn global_skill_is_opt_in_and_respects_local_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let skill = root.join(".agents/skills/memok");
+    assert_ok(cli(root, &["skill", "install", "--dry-run"]));
+    assert!(!skill.exists());
+    for _ in 0..2 {
+        assert_ok(cli(root, &["skill", "install"]));
+    }
+    assert_eq!(
+        fs::read_to_string(skill.join("SKILL.md")).unwrap(),
+        include_str!("../skills/memok/SKILL.md")
+    );
+    assert!(
+        skill.join("agents/openai.yaml").exists() && skill.join("references/memory.md").exists()
+    );
+    assert!(!skill.join("GLOBAL_MEMORY.md").exists());
+    assert!(!root.join(".config/memok").exists());
+    fs::write(skill.join("SKILL.md"), "custom").unwrap();
+    assert!(!cli(root, &["skill", "install"]).status.success());
+    assert_eq!(
+        fs::read_to_string(skill.join("SKILL.md")).unwrap(),
+        "custom"
+    );
+}
+
+#[test]
+fn renamed_executable_can_remove_its_own_registration() {
+    let home = tempfile::tempdir().unwrap();
+    let binary = home.path().join("memok-preview");
+    fs::copy(env!("CARGO_BIN_EXE_memok"), &binary).unwrap();
+    let config = home.path().join(".claude.json");
+    for command in ["connect", "disconnect"] {
+        assert_ok(
+            Command::new(&binary)
+                .env("HOME", home.path())
+                .args([command, "claude-code"])
+                .output()
+                .unwrap(),
+        );
+        let data = read_json(&config);
+        assert_eq!(
+            data["mcpServers"].get("memok").is_some(),
+            command == "connect"
+        );
+    }
+}
+
+#[test]
+fn codex_registration_keeps_individual_tool_policies_effective() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(".codex/config.toml");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(
+        &file,
+        "[mcp_servers.memok]\ncommand='memok'\nargs=['run']\ndisabled_tools=['write_file']\n",
+    )
+    .unwrap();
+    assert_ok(cli(home.path(), &["connect", "codex", "--allow-write"]));
+    let cfg = fs::read_to_string(file)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    let server = &cfg["mcp_servers"]["memok"];
+    assert_eq!(server["disabled_tools"][0].as_str(), Some("write_file"));
+    assert!(
+        server["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a.as_str() == Some("--full"))
+    );
+}
+
+#[test]
+fn existing_skill_links_are_not_followed() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    assert_ok(cli(root, &["skill", "install"]));
+    let dir = root.join(".agents/skills/memok/agents");
+    let other = root.join("other");
+    fs::rename(&dir, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &dir).unwrap();
+    assert!(
+        !cli(root, &["skill", "install", "--dry-run"])
+            .status
+            .success()
+    );
+    assert!(dir.is_symlink());
+}
+
+#[test]
+fn registration_uses_verified_homebrew_link() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = root.path().join("Cellar/memok/0.6.0/bin/memok");
+    let link = root.path().join("bin/memok");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_memok"), &exe).unwrap();
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    assert_ok(
+        Command::new(&exe)
+            .env("HOME", root.path())
+            .args(["connect", "claude-code"])
+            .output()
+            .unwrap(),
+    );
+    let data = read_json(&root.path().join(".claude.json"));
+    assert_eq!(
+        data["mcpServers"]["memok"]["command"],
+        link.to_str().unwrap()
+    );
+}

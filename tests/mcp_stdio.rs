@@ -1282,3 +1282,87 @@ fn feedback_respects_rerank_budget_and_short_response_limit() {
     );
     assert!(text(&msg).chars().count() <= 7);
 }
+
+#[test]
+fn compact_catalog_describes_and_runs_extras_without_granting_write_access() {
+    let home = sqlite_fixture();
+    let mut reader = Session::connect(&home, false);
+    let list = reader.request("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    assert!(tools.len() <= 7);
+    assert!(tools.iter().any(|t| t["name"] == "memok_read"));
+    assert!(!list.to_string().contains("write_file"));
+    let schema = reader.tool("memok_read", json!({"operation":"list_files"}));
+    assert!(text(&schema).contains("dirpath"));
+    let via = reader.tool(
+        "memok_read",
+        json!({"operation":"list_files","arguments":{}}),
+    );
+    assert_eq!(via, reader.tool("list_files", json!({})));
+    let write =
+        json!({"operation":"write_file","arguments":{"filepath":"new.md","content":"changed"}});
+    for tool in ["memok_read", "memok_write"] {
+        assert_eq!(reader.tool(tool, write.clone())["isError"], true);
+    }
+    let mut writer = Session::connect(&home, true);
+    assert_eq!(writer.tool("memok_read", write.clone())["isError"], true);
+    assert!(
+        text(&writer.tool("memok_write", json!({"operation":"write_file"}))).contains("filepath")
+    );
+    assert!(!home.path().join("vault/new.md").exists());
+    text(&writer.tool("memok_write", write));
+    assert!(
+        fs::read_to_string(home.path().join("vault/new.md"))
+            .unwrap()
+            .contains("changed")
+    );
+}
+
+#[test]
+fn full_and_filtered_codex_sessions_advertise_individual_tools() {
+    let home = sqlite_fixture();
+    let root = home.path();
+    let codex = root.join(".codex");
+    fs::create_dir(&codex).unwrap();
+    fs::write(
+        codex.join("config.toml"),
+        "[mcp_servers.memok]\ncommand='memok'\nargs=['run']\ndisabled_tools=['write_file']\n",
+    )
+    .unwrap();
+    let list = |client: &str, flags: &[&str]| {
+        let mut child = Command::new(BIN)
+            .arg("run")
+            .arg("--allow-write")
+            .args(flags)
+            .env("HOME", root)
+            .env("CODEX_HOME", &codex)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input,"{}",json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":client,"version":"1"}}})).unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+        )
+        .unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let reply: Value =
+            serde_json::from_slice(output.stdout.split(|&b| b == b'\n').nth(1).unwrap()).unwrap();
+        reply["result"]["tools"].clone()
+    };
+    let full = list("test", &["--full"]);
+    assert!(
+        full.as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "write_file")
+    );
+    assert!(!full.to_string().contains("memok_write"));
+    assert_eq!(list("codex_cli_rs", &[]), full);
+    assert_ne!(list("test", &[]), full);
+}

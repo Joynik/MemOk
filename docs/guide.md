@@ -21,6 +21,32 @@ Run `memok connect CLIENT` to register MemOk. Use the following client names:
 | Claude Desktop | `claude-desktop` |
 | OpenCode | `opencode` |
 | Pi | `pi` |
+| Antigravity | `antigravity` |
+
+Use **Connect client** or **Disconnect client** in the terminal menu, or run the commands below.
+Choose one client or `all` for all six, including Claude Desktop. Bulk registration creates
+configuration files even for absent clients. Each file is updated independently. Use `--dry-run` to
+preview. Antigravity uses `~/.gemini/config/mcp_config.json`.
+
+```sh
+memok connect all --dry-run
+memok connect codex --allow-write
+memok disconnect codex
+```
+
+Compact mode is the default. To show every tool separately, use `memok connect codex --full` or
+`memok run --full`. Repeat `--allow-write` when changing modes to retain write access. Use
+`memok disconnect all` to remove MemOk from all supported clients.
+
+If your client restricts individual tools, use `--full` to keep their names visible. MemOk detects
+individual operation rules in the Codex user configuration for the `memok` server. Do not mix group
+rules (`memok_read`, `memok_write`) with rules for operations inside those groups. Check workspace
+and other client policies separately.
+
+Choose **Install agent skill** or run `memok skill install` to copy the bundled skill to
+`~/.agents/skills/memok/`. Preview with `--dry-run`. Installation leaves existing custom skills and
+global instructions untouched. Review [Global Memory](../skills/GLOBAL_MEMORY.md) separately.
+Registering MCP and installing the skill are independent, opt-in actions.
 
 Add `--allow-write` to grant a client permission to edit notes. For manual registration, use
 `memok run` for read-only access or `memok run --allow-write` for editing. Restart the client after

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- Connect or disconnect Antigravity or all supported clients from the CLI or menu.
+- Install the bundled skill on request with `memok skill install`.
+
+### Changed
+
+- Indexed MCP sessions now advertise a smaller tool list by default. Use `--full` with `run` or
+  `connect` for individual tool listings. Keep full mode for per-operation client permissions.
+
+### Fixed
+
+- Use a verified Homebrew link for registrations and recognize renamed MemOk executables when
+  disconnecting.
+
 ## 0.6.0 — 2026-12-23
 
 ### Added

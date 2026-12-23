@@ -46,7 +46,8 @@ to grant write access.
 | --- | --- |
 | `memok` | Open the interactive terminal menu. |
 | `memok init` | Configure folders, indexing, and MCP clients. |
-| `memok connect CLIENT`, `memok disconnect CLIENT` | Add or remove an MCP client registration. |
+| `memok connect CLIENT`, `memok disconnect CLIENT` | Register or remove one client or `all`. Preview with `--dry-run`. |
+| `memok skill install` | Install the bundled agent skill. Preview with `--dry-run`. |
 | `memok run`, `memok stop` | Start the MCP server on standard input and output, or stop local MCP sessions. |
 | `memok status`, `memok logs` | Check service health and read the logs. |
 | `memok vaults` | List the configured folders. |
@@ -62,6 +63,14 @@ to grant write access.
 Run `memok --help` to see the available flags.
 
 ## MCP tools
+
+By default indexed vaults expose `search_vault`, `get_file`, `recall_memory` and `memok_read`. Write
+access adds `remember`, `edit_note` and `memok_write`. Use `memok_read` and `memok_write` for
+additional operations. For example, call `memok_read` with `{"operation":"search_facts"}` for its
+schema, then `{"operation":"search_facts","arguments":{"query":"train"}}` to execute. Use
+`arguments: {}` to run a parameterless operation. Original direct calls still work. Pass `--full` to
+`run` or `connect` to advertise all operations individually. File-only configurations keep their
+original catalog.
 
 The table assumes an indexed configuration. Write tools require `--allow-write`. See
 [structured notes](guide.md#structured-notes) for examples of facts, links and edits.
