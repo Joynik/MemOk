@@ -7,14 +7,17 @@ mod index_worker;
 mod knowledge;
 mod local_model;
 mod mcp;
+mod memory;
 mod menu;
 mod migrate;
 mod ollama;
 mod open_note;
+mod privacy;
 mod release;
 mod runtime;
 mod search_metrics;
 mod setup;
+mod summary;
 mod text;
 mod vault;
 
@@ -39,7 +42,7 @@ MemOk
   memok dashboard [--no-open | stop | restart | serve [PORT]]
   memok migrate [--embedding-model MODEL] [--backend BACKEND] [--dry-run] [--yes]
   memok doctor
-  memok import-chats FILE --into FOLDER [--dry-run]
+  memok import-chats FILE --into FOLDER [--capture-decisions] [--dry-run]
   memok reindex
   memok config path
   memok config edit
@@ -201,7 +204,11 @@ fn run() -> io::Result<()> {
         }
         [command, rest @ ..] if command == "import-chats" => import::run(&path, rest)?,
         [command] if command == "reindex" => {
-            let count = index::sync(&path, true)?;
+            let count = if io::stderr().is_terminal() {
+                index::sync_interactive(&path, menu::russian(&path))?
+            } else {
+                index::sync(&path, true)?
+            };
             println!("Indexed {count} notes");
         }
         [command] if command == "status" => {

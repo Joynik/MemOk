@@ -62,8 +62,12 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
                     ))
                 } else {
                     settings(path).and_then(|(vaults, config)| match (name, config.as_ref()) {
+                        ("get_file", current) => vaults.get_file(&params["arguments"], current),
                         ("search_vault", Some(current)) => {
                             index::search(current, &vaults, &params["arguments"], path)
+                        }
+                        ("recall_memory", Some(_)) => {
+                            crate::memory::access(&vaults, &params["arguments"], false)
                         }
                         ("doctor", Some(current)) => index::doctor(current, &vaults),
                         ("search_facts", Some(current)) => {
@@ -87,7 +91,13 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
                                 .append(true)
                                 .open(path.with_file_name("write.lock"))?;
                             guard.lock()?;
-                            vaults.call(name, &params["arguments"])
+                            if name == "search_feedback" && config.is_some() {
+                                index::rate(&vaults, &params["arguments"], path)
+                            } else if name == "remember" && config.is_some() {
+                                crate::memory::access(&vaults, &params["arguments"], true)
+                            } else {
+                                vaults.call(name, &params["arguments"])
+                            }
                         }
                         _ => vaults.call(name, &params["arguments"]),
                     })
@@ -115,7 +125,12 @@ pub fn serve(allow_write: bool, path: &Path) -> io::Result<()> {
 fn is_write(name: &str) -> bool {
     matches!(
         name,
-        "append_content" | "write_file" | "edit_note" | "move_note"
+        "search_feedback"
+            | "remember"
+            | "append_content"
+            | "write_file"
+            | "edit_note"
+            | "move_note"
     )
 }
 
@@ -137,7 +152,30 @@ fn tools(allow_write: bool, indexed: bool) -> Vec<Value> {
         let knowledge: Vec<Value> =
             serde_json::from_str(include_str!("knowledge_tools.json")).expect("valid tool schemas");
         tools.extend(knowledge);
+        for (name, desc) in [
+            (
+                "remember",
+                "Save a confirmed fact with its source. Use correct to supersede all alternatives or reject to retire one.",
+            ),
+            (
+                "recall_memory",
+                "Read consolidated evidence and conflicting values for a scoped key. Request history for past corrections.",
+            ),
+        ] {
+            let mut props = json!({"scope":{"type":"string","enum":["user","agent","project"]},"owner":{"type":"string"},"key":{"type":"string"}});
+            let mut required = vec!["scope", "owner", "key"];
+            if name == "remember" {
+                required.extend(["value", "source"]);
+                props["value"] = json!({"type":"string"});
+                props["source"] = json!({"type":"string"});
+                props["action"] = json!({"type":"string","enum":["add","correct","reject"]});
+            } else {
+                props["history"] = json!({"type":"boolean"});
+            }
+            tools.push(json!({"name":name,"description":desc,"inputSchema":{"type":"object","required":required,"properties":props}}))
+        }
         tools.extend([
+            json!({"name":"search_feedback","description":"After explicit user feedback, promote, demote or reset a path for the same query.","inputSchema":{"type":"object","required":["query","filepath","rating"],"properties":{"query":{"type":"string"},"filepath":{"type":"string"},"rating":{"type":"string","enum":["up","down","clear"]}}}}),
             json!({"name":"search_vault","description":"Search indexed notes by meaning, keywords, or both","inputSchema":{
                 "type":"object","required":["query"],"properties":{
                     "query":{"type":"string"},"folder":{"type":"string","description":"Relative folder. Uses live Boolean search with AND, OR, NOT, quoted phrases and tag:name."},"mode":{"type":"string","enum":["hybrid","semantic","keyword","boolean"],"default":"hybrid"},
@@ -148,6 +186,13 @@ fn tools(allow_write: bool, indexed: bool) -> Vec<Value> {
             json!({"name":"list_indexed_notes","description":"List indexed notes and timestamps","inputSchema":{"type":"object","properties":{}}}),
             json!({"name":"reindex_vault","description":"Update the note index in the background","inputSchema":{"type":"object","properties":{}}}),
         ]);
+    }
+    for tool in &mut tools {
+        if matches!(tool["name"].as_str(), Some("get_file" | "search_vault")) {
+            let props = &mut tool["inputSchema"]["properties"];
+            props["level"] = json!({"type":"string","enum":["L0","L1","L2"],"description":"Start with L0 (sentence), L1 for highlights, L2 for original note or matching passage."});
+            props["max_chars"] = json!({"type":"integer","minimum":1});
+        }
     }
     tools.retain(|tool| allow_write || !is_write(tool["name"].as_str().unwrap_or_default()));
     tools

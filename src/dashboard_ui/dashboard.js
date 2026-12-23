@@ -83,7 +83,7 @@ async function fetchStats() {
     const metrics = s.search_metrics;
     if (metrics) {
       document.getElementById('v-search-requests').textContent = metrics.available ? metrics.requests : '—';
-      document.getElementById('v-search-duration').textContent = metrics.available ? (metrics.duration_ms / 1000).toFixed(2) + ' s' : '—';
+      document.getElementById('v-search-duration').textContent = metrics.available && metrics.requests ? (metrics.duration_ms / metrics.requests).toFixed(1) + ' ms' : '—';
       document.getElementById('d-search-outcomes').textContent =
         t('Results') + ': ' + metrics.results + ' · ' + t('Errors') + ': ' + metrics.errors;
       const backends = {};
@@ -291,6 +291,7 @@ async function testSearch() {
   if (!q) {
     return;
   }
+  const started = Date.now();
   const limit = document.getElementById('search-limit').value;
   const minSim = document.getElementById('search-min-sim').value;
   const mode = document.getElementById('search-mode').value;
@@ -304,7 +305,7 @@ async function testSearch() {
     const res = await fetch(url, { signal: controller.signal });
     const data = await res.json();
     if (controller.signal.aborted) { return; }
-    searchResult = data;
+    searchResult = { ...data, elapsed: Date.now() - started };
   } catch {
     if (controller.signal.aborted) { return; }
     searchResult = { error: t('Search failed') };
@@ -315,6 +316,8 @@ async function testSearch() {
 function renderSearchResult(data) {
   const div = document.getElementById('search-results');
   div.replaceChildren();
+  document.getElementById('search-summary').textContent = data.results
+    ? t('Results') + ': ' + data.results.length + ' · ' + data.elapsed + ' ms' : '';
   if (!data.results || data.results.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'empty-state';
@@ -330,8 +333,28 @@ function renderSearchResult(data) {
     const path = document.createElement('code');
     path.textContent = result.path;
     const excerpt = document.createElement('p');
-    excerpt.textContent = result.content.substring(0, 200) + '…';
+    let preview = '';
+    let count = 0;
+    for (const char of result.content) {
+      if (++count > 200) break;
+      preview += char;
+    }
     card.append(score, ' — ', path, excerpt);
+    if (count <= 200) {
+      excerpt.textContent = preview;
+    } else {
+      const toggle = document.createElement('button');
+      toggle.className = 'collapse-btn';
+      let expanded = false;
+      const show = () => {
+        excerpt.textContent = expanded ? result.content : preview + '…';
+        toggle.textContent = t(expanded ? 'Show less' : 'Show passage');
+        toggle.setAttribute('aria-expanded', String(expanded));
+      };
+      toggle.addEventListener('click', () => { expanded = !expanded; show(); });
+      show();
+      card.append(toggle);
+    }
     div.appendChild(card);
   });
 }
@@ -508,5 +531,8 @@ document.getElementById('btn-ollama').addEventListener('click', startOllama);
 document.getElementById('btn-reindex').addEventListener('click', () => triggerReindex(false));
 document.getElementById('btn-rebuild').addEventListener('click', () => triggerReindex(true));
 document.getElementById('btn-prune').addEventListener('click', pruneIndex);
+document.getElementById('search-query').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing) return testSearch();
+});
 document.getElementById('btn-search').addEventListener('click', testSearch);
 document.getElementById('recent-toggle').addEventListener('click', toggleRecent);

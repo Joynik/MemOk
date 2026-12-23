@@ -51,6 +51,10 @@ fn open_file(file: &std::path::Path, flags: OpenFlags) -> io::Result<Connection>
         .map_err(io::Error::other)
 }
 
+pub(super) fn open_reader(file: &std::path::Path) -> io::Result<Connection> {
+    open_file(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
 pub(super) fn open_private(file: PathBuf) -> io::Result<Connection> {
     match create_private(&file) {
         Ok(()) => {}
@@ -65,7 +69,7 @@ pub fn check_profile(settings: &Settings, model: &str) -> io::Result<()> {
     if !file.try_exists()? {
         return Ok(());
     }
-    let db = open_file(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = open_reader(&file)?;
     if db
         .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
         .map_err(io::Error::other)?
@@ -370,6 +374,24 @@ impl Store {
             })
             .map_err(io::Error::other)
     }
+    pub(super) fn permalinks(&self, roots: &[String], link: &str) -> io::Result<Vec<String>> {
+        let mut stmt = self
+            .0
+            .prepare(
+                r#"SELECT path FROM notes
+            WHERE vault IN (SELECT value FROM json_each(?1))
+              AND instr(graph,'"permalink":')>0
+              AND json_extract(graph,'$.knowledge.fields.permalink')=?2 LIMIT 2"#,
+            )
+            .map_err(io::Error::other)?;
+        stmt.query_map(params![serde_json::to_string(roots)?, link], |row| {
+            row.get(0)
+        })
+        .map_err(io::Error::other)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(io::Error::other)
+    }
+
     pub fn graph_note(&self, vault: &str, path: &str) -> io::Result<GraphNote> {
         let graph: String = self
             .0

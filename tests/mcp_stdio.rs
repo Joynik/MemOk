@@ -1052,3 +1052,233 @@ fn sqlite_reports_each_failed_path_once_across_batches() {
     }
     assert_eq!(error.matches("broken").count(), 70, "{error}");
 }
+
+#[test]
+fn layers_preserve_sources_and_hide_private_content() {
+    let home = sqlite_fixture();
+    let path = home.path().join("vault/a.md");
+    fs::write(&path, format!("---\npermalink: main/train\n---\n# Rail\nExpress leaves at dawn.\n<private>hiddenmarker</private>\n- [decision] Use platform two.\n{}", "body ".repeat(200))).unwrap();
+    rebuild(&home);
+    let mut m = Session::connect(&home, false);
+    let get = |level| json!({"filepath":"memory://main/train","level":level});
+    let short = m.tool("get_file", get("L0"));
+    assert_eq!(text(&short), "Express leaves at dawn.");
+    let medium = m.tool("get_file", get("L1"));
+    assert!(text(&medium).contains("platform two"));
+    let full = m.tool("get_file", get("L2"));
+    assert!(text(&full).len() > 900 && !text(&full).contains("hiddenmarker"));
+    let hits = m.tool(
+        "search_vault",
+        json!({"query":"Express","level":"L0","max_chars":80}),
+    );
+    assert!(text(&hits).contains("a.md") && text(&hits).chars().count() <= 80);
+    assert!(!text(&m.tool("search_vault", json!({"query":"hiddenmarker"}))).contains("a.md"));
+    assert!(m.tool("get_file", get("L3"))["isError"] == true);
+    fs::rename(&path, home.path().join("vault/train.md")).unwrap();
+    rebuild(&home);
+    assert_eq!(text(&m.tool("get_file", get("L0"))), text(&short));
+}
+
+#[test]
+fn scoped_memory_keeps_evidence_conflicts_and_corrections() {
+    let home = sqlite_fixture();
+    let mut m = Session::connect(&home, true);
+    let mut args =
+        json!({"scope":"project","owner":"demo","key":"storage","value":"SQLite","source":"a.md"});
+    assert!(Session::connect(&home, false).tool("remember", args.clone())["isError"] == true);
+    text(&m.tool("remember", args.clone()));
+    text(&m.tool("remember", args.clone()));
+    args["source"] = json!("b.md");
+    text(&m.tool("remember", args.clone()));
+    args["value"] = json!("PostgreSQL");
+    text(&m.tool("remember", args.clone()));
+    let read = json!({"scope":"project","owner":"demo","key":"storage","history":true});
+    let state = json_tool(&mut m, "recall_memory", read.clone());
+    assert_eq!(state["history"].as_array().unwrap().len(), 3);
+    assert_eq!(state["current"]["SQLite"].as_array().unwrap().len(), 2);
+    assert_eq!(state["conflict"], true);
+    args["action"] = json!("correct");
+    text(&m.tool("remember", args.clone()));
+    let state = json_tool(&mut m, "recall_memory", read);
+    assert_eq!(state["conflict"], false);
+    assert_eq!(state["history"].as_array().unwrap().len(), 4);
+    assert!(state["current"].get("SQLite").is_none());
+    assert_eq!(
+        json_tool(
+            &mut m,
+            "recall_memory",
+            json!({"scope":"agent","owner":"demo","key":"storage"})
+        )["current"],
+        json!({})
+    );
+    args["owner"] = json!("../escape");
+    assert!(m.tool("remember", args)["isError"] == true);
+}
+
+#[test]
+fn feedback_changes_only_the_rated_query_and_can_be_cleared() {
+    let home = sqlite_fixture();
+    for path in ["a.md", "b.md"] {
+        fs::write(home.path().join("vault").join(path), "rail timetable").unwrap()
+    }
+    rebuild(&home);
+    let mut m = Session::connect(&home, true);
+    let query = json!({"query":"rail","limit":1});
+    let first = m.tool("search_vault", query.clone());
+    let other = if text(&first).contains("a.md") {
+        "b.md"
+    } else {
+        "a.md"
+    };
+    let vote = json!({"query":"rail","filepath":other,"rating":"up"});
+    assert_eq!(
+        Session::connect(&home, false).tool("search_feedback", vote.clone())["isError"],
+        true
+    );
+    text(&m.tool("search_feedback", vote.clone()));
+    assert!(text(&m.tool("search_vault", query.clone())).contains(other));
+    assert!(!text(&m.tool("search_vault", json!({"query":"timetable","limit":1}))).contains(other));
+    text(&m.tool(
+        "search_feedback",
+        json!({"query":"rail","filepath":other,"rating":"clear"}),
+    ));
+    assert_eq!(text(&m.tool("search_vault", query)), text(&first));
+}
+
+#[test]
+fn ambiguous_or_stale_permalinks_never_return_the_wrong_source() {
+    let home = sqlite_fixture();
+    let vault = home.path().join("vault");
+    let entry = "---\npermalink: docs/shared\n---\nCommon";
+    for name in ["a.md", "b.md"] {
+        fs::write(vault.join(name), entry).unwrap();
+    }
+    rebuild(&home);
+    let mut session = Session::connect(&home, false);
+    let args = json!({"filepath":"memory://docs/shared"});
+    assert_eq!(session.tool("get_file", args.clone())["isError"], true);
+    fs::write(vault.join("b.md"), "Second").unwrap();
+    rebuild(&home);
+    assert!(text(&session.tool("get_file", args.clone())).contains("Common"));
+    fs::write(vault.join("a.md"), "Different note").unwrap();
+    assert_eq!(session.tool("get_file", args)["isError"], true);
+}
+
+#[test]
+fn redacted_notes_are_safe_from_incomplete_replacements() {
+    let home = fixture();
+    let path = home.path().join("vault/a.md");
+    let body = "Public note\npassword: hiddenmarker\n<private>personal</private>";
+    fs::write(&path, body).unwrap();
+    let mut m = Session::connect(&home, true);
+    let output = m.tool("get_file", json!({"filepath":"a.md"}));
+    assert!(!text(&output).contains("hiddenmarker") && !text(&output).contains("personal"));
+    assert_eq!(
+        m.tool(
+            "write_file",
+            json!({"filepath":"a.md","content":"Public note"})
+        )["isError"],
+        true
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), body);
+}
+
+#[test]
+fn scoped_ledger_stays_out_of_search_even_if_ignore_rules_include_hidden_files() {
+    let home = sqlite_fixture();
+    fs::write(
+        home.path().join("vault/.memokignore"),
+        "!.memok-memory/\n!.memok-memory/**\n",
+    )
+    .unwrap();
+    let mut session = Session::connect(&home, true);
+    let record = json!({"scope":"project","owner":"sample","key":"test","value":"ledgerneedle","source":"a.md"});
+    text(&session.tool("remember", record));
+    rebuild(&home);
+    for (name, empty) in [
+        ("simple_search", "No matches for: ledgerneedle"),
+        ("search_vault", "No matching indexed notes"),
+    ] {
+        let result = session.tool(name, json!({"query":"ledgerneedle"}));
+        assert_eq!(text(&result), empty, "{name}: {result}");
+    }
+}
+
+#[test]
+fn scoped_memory_rejects_credentials_and_handles_ambiguous_vault_names() {
+    let home = sqlite_fixture();
+    let config = home.path().join(".config/memok/config.toml");
+    let second = home.path().join("other");
+    fs::create_dir(&second).unwrap();
+    fs::create_dir(home.path().join("vault/vault")).unwrap();
+    let mut data: toml::Table = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    data["vaults"]
+        .as_array_mut()
+        .unwrap()
+        .push(second.display().to_string().into());
+    fs::write(config, toml::to_string(&data).unwrap()).unwrap();
+    let mut session = Session::connect(&home, true);
+    let mut args =
+        json!({"scope":"agent","owner":"a","key":"status","value":"safe","source":"a.md"});
+    text(&session.tool("remember", args.clone()));
+    args["value"] = json!("BEARER sample");
+    assert_eq!(session.tool("remember", args.clone())["isError"], true);
+    let state = json_tool(&mut session, "recall_memory", args);
+    assert_eq!(state["current"], json!({"safe":["a.md"]}));
+    let body =
+        fs::read_to_string(home.path().join("vault/.memok-memory/agent/a/status.md")).unwrap();
+    assert!(!body.contains("BEARER"));
+}
+
+#[test]
+fn feedback_respects_rerank_budget_and_short_response_limit() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let home = sqlite_fixture();
+    for i in 0..8 {
+        fs::write(home.path().join(format!("vault/doc{i}.md")), "railroad").unwrap();
+    }
+    rebuild(&home);
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let config = home.path().join(".config/memok/config.toml");
+    let mut data: toml::Table = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    data["ollama"] = toml::Value::Table(
+        toml::from_str(&format!(
+            "url='http://{}'\nmodel='stub'\nrerank_model='judge'\nrerank_candidates=3",
+            server.server_addr()
+        ))
+        .unwrap(),
+    );
+    fs::write(config, toml::to_string(&data).unwrap()).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let worker = std::thread::spawn(move || {
+        while let Some(req) = server
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+        {
+            assert_eq!(req.url(), "/api/generate");
+            count.fetch_add(1, Ordering::SeqCst);
+            req.respond(tiny_http::Response::from_string(r#"{"response":"0.7"}"#))
+                .unwrap();
+        }
+    });
+    let mut m = Session::connect(&home, true);
+    text(&m.tool(
+        "search_feedback",
+        json!({"query":"railroad","filepath":"doc1.md","rating":"up"}),
+    ));
+    text(&m.tool(
+        "search_vault",
+        json!({"query":"railroad","mode":"keyword","limit":1}),
+    ));
+    worker.join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let msg = m.tool(
+        "search_vault",
+        json!({"query":"railroad","vault":"missing","max_chars":7}),
+    );
+    assert!(text(&msg).chars().count() <= 7);
+}

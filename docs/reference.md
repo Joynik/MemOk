@@ -10,6 +10,17 @@ From a local checkout with a Rust toolchain, run the following command.
 cargo install --path . --locked
 ```
 
+## Terminal menu
+
+Run `memok` in a terminal. Use ↑ and ↓ to move, Enter to select, Home and End to jump, `?` to
+highlight Help, and Esc or q to exit. Narrow windows show hints below the list. Resize and press an
+arrow key to refresh the layout.
+
+Select **Language** to switch between English (default) and Russian. Select **Theme** to toggle dark
+and light colors. Set `NO_COLOR` for plain text. MemOk stores these choices and the last selected
+command in `~/.config/memok/menu.json`. Menu language does not change search settings or command
+output. Reindexing shows notes scanned in a terminal.
+
 ## Manual MCP configuration
 
 For clients with a JSON MCP configuration, you can register MemOk manually.
@@ -42,7 +53,7 @@ to grant write access.
 | `memok open` | Open selected Markdown files in Obsidian. |
 | `memok dashboard` | Open the dashboard in your browser. |
 | `memok doctor` | Find missing index entries, duplicate notes and unresolved links. |
-| `memok import-chats FILE --into FOLDER [--dry-run]` | Import ChatGPT or Claude JSON as Markdown. |
+| `memok import-chats FILE --into FOLDER [--capture-decisions] [--dry-run]` | Import ChatGPT or Claude JSON as Markdown. |
 | `memok reindex` | Rebuild the search index. |
 | `memok migrate` | Change the database backend or embedding model. |
 | `memok config path`, `memok config edit` | Find or edit the configuration file. |
@@ -62,6 +73,8 @@ The table assumes an indexed configuration. Write tools require `--allow-write`.
 | `simple_search` | Find exact text in the first configured folder. |
 | `recent_changes` | List recently changed Markdown files in the first configured folder. |
 | `search_vault` | Search indexed files by keyword, meaning, or both. |
+| `remember`, `recall_memory` | Record and recall scoped facts with sources and correction history. |
+| `search_feedback` | Promote, demote or reset a result for the same query with write access. |
 | `get_note_connections` | Find related files through indexed Markdown wikilinks. |
 | `list_indexed_notes`, `reindex_vault` | List indexed files or update the index in the background. |
 | `build_context` | Collect indexed facts and links with source paths and line numbers. |
@@ -70,3 +83,5 @@ The table assumes an indexed configuration. Write tools require `--allow-write`.
 | `infer_schema`, `validate_note` | Suggest common fields and sections, then validate a note. |
 | `edit_note`, `move_note` | Replace a section or unique text, or move a Markdown file with write access. |
 | `write_file`, `append_content` | Write or append to files when the client has write access. |
+
+See [short answers and memory controls](guide.md#short-answers-and-memory-controls) for examples.

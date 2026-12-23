@@ -223,7 +223,8 @@
   }
   .search-result:last-child { margin-bottom: 0; }
   .search-result strong { color: var(--accent-text); font: 600 .77rem var(--mono); }
-  .search-result p { font-size: .81rem; color: var(--muted); margin-top: 9px; line-height: 1.6; }
+  .search-result .collapse-btn { width: auto; padding: 4px 10px; margin-top: 10px; }
+  .search-result p { overflow-wrap: anywhere; white-space: pre-wrap; font-size: .81rem; color: var(--muted); margin-top: 9px; line-height: 1.6; }
   .search-result code { font: .77rem var(--mono); color: var(--text); overflow-wrap: anywhere; }
   .empty-state { color: var(--muted); font-size: .83rem; padding: 18px 0; }
   button:focus-visible, input:focus-visible, select:focus-visible {

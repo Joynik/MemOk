@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.6.0 — 2026-12-23
+
+### Added
+
+- Use the MemOk agent skill and the optional global memory rules in `skills/`.
+- Adaptive terminal menu with English and Russian controls, light and dark themes, and scan
+  progress.
+- Request one sentence or a short overview before reading a complete note. Open indexed notes by
+  permanent link and rate search results for repeated queries.
+- Keep separate user, project and agent memories with sources, competing values and corrections.
+- Extract marked user decisions when importing chats with `--capture-decisions`.
+
+### Changed
+
+- Update FastEmbed to 8.1.0 for local search.
+- Hide private blocks and likely credentials from note reads, indexing and chat imports. Refresh
+  existing indexes after upgrading.
+- Search the dashboard with Enter, expand long results and see average and per-query search times.
+
 ## 0.5.2 — 2026-12-23
 
 ### Fixed

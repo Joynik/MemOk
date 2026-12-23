@@ -1,0 +1,5 @@
+interface:
+  display_name: "MemOk"
+  short_description: "Recall and update shared project and user memory"
+  brand_color: "#65E3DA"
+  default_prompt: "Use $memok to find the latest confirmed decision for this project and show its source."

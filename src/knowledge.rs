@@ -274,16 +274,7 @@ pub fn read_slice<'a>(text: &'a str, args: &Value) -> io::Result<&'a str> {
     } else {
         offsets.nth(last - first).unwrap_or(text.len())
     };
-    let slice = &text[start..end];
-    let cap = number("max_chars", usize::MAX)?;
-    Ok(if cap >= slice.len() {
-        slice
-    } else {
-        &slice[..slice
-            .char_indices()
-            .nth(cap)
-            .map_or(slice.len(), |(i, _)| i)]
-    })
+    Ok(&text[start..end])
 }
 
 pub fn infer(notes: impl Iterator<Item = io::Result<String>>) -> io::Result<Value> {

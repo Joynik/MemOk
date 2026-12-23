@@ -1,6 +1,6 @@
 [package]
 name = "memok"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -10,7 +10,7 @@ ignored = []
 [dependencies]
 cap-std = "4.0.3"
 dialoguer = { version = "0.12.1", default-features = false }
-fastembed = { version = "=7.8.2", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "fancy-regex"] }
+fastembed = { version = "=8.1.0", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "fancy-regex"] }
 form_urlencoded = "1.2.3"
 ignore = "0.4.35"
 jiff = "1.1.1"
@@ -18,6 +18,7 @@ jsonc-parser = { version = "0.34.2", features = ["cst", "serde"] }
 libc = "0.2.192"
 notify = "9.0.1"
 postgres = "0.19.15"
+regex = "1.13.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustix = { version = "1.1.7", features = ["fs"] }
 serde = { version = "1.0.230", features = ["derive"] }

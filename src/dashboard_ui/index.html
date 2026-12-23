@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="memok-token" content="{{TOKEN}}">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23edff59'/%3E%3Cpath d='M7 24V8l9 10 9-10v16' fill='none' stroke='%23181918' stroke-width='3'/%3E%3C/svg%3E">
 <title>MemOk — Dashboard</title>
 <link rel="stylesheet" href="/dashboard.css">
 </head>
@@ -107,7 +108,7 @@
     <div class="card-detail">Current UTC hour and previous 23</div>
   </div>
   <div class="card">
-    <div class="card-label">Search duration</div>
+    <div class="card-label">Average search time</div>
     <div class="card-value" id="v-search-duration">—</div>
     <div class="card-detail" id="d-search-outcomes"></div>
   </div>
@@ -120,8 +121,6 @@
 <div class="section-head" id="search"><div><div class="section-kicker">EXPLORE</div><h2>Search your notes</h2></div><span class="section-note">Test search and recent indexing</span></div>
 <div class="workbench">
 <div class="search-panel panel">
-  <h2>Test search</h2>
-  <p class="panel-description">Run a query against your indexed notes.</p>
   <div class="search-controls">
     <label class="field-query">
       Query
@@ -149,6 +148,7 @@
     </label>
     <button class="btn" id="btn-search">Search ↗</button>
   </div>
+  <div id="search-summary" class="card-detail" role="status"></div>
   <div id="search-results" class="search-results" aria-live="polite"></div>
 </div>
 <div class="recent panel">

@@ -61,6 +61,13 @@ pub fn sync_notes(
         match note {
             Ok((path, body)) => {
                 saw_note = true;
+                if let Some((label, n)) = SCAN.get() {
+                    let n = n + 1;
+                    SCAN.set(Some((label, n)));
+                    if n == 1 || n.is_multiple_of(32) {
+                        eprint!("\r{label}: {n}");
+                    }
+                }
                 if let Err(error) = sync(&path, body) {
                     failures.push(format!("{path}: {error}"));
                 }
@@ -191,4 +198,23 @@ pub(crate) fn sync_locked(
         eprintln!("memok: could not save index state: {error}");
     }
     result.and_then(SyncReport::complete)
+}
+
+// Only the foreground CLI scan reports progress. Workers keep their own thread state.
+thread_local! {
+    static SCAN: std::cell::Cell<Option<(&'static str, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn sync_interactive(path: &std::path::Path, russian: bool) -> io::Result<usize> {
+    let label = if russian {
+        "Просмотрено заметок"
+    } else {
+        "Notes scanned"
+    };
+    SCAN.set(Some((label, 0)));
+    eprint!("{label}: 0");
+    let result = sync(path, true);
+    let (_, count) = SCAN.take().unwrap();
+    eprintln!("\r{label}: {count}");
+    result
 }

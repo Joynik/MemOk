@@ -14,3 +14,7 @@ tables = false
 headings = true
 reflow = true
 reflow-mode = "normalize"
+
+# This file is a section for insertion into AGENTS.md.
+[per-file-ignores]
+"skills/GLOBAL_MEMORY.md" = ["MD041"]

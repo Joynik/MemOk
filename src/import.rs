@@ -37,12 +37,13 @@ fn messages(chat: &Value) -> io::Result<Vec<&Value>> {
     }
 }
 
-fn render(chat: &Value) -> io::Result<Option<(String, String)>> {
+fn render(chat: &Value, capture: bool) -> io::Result<Option<(String, String)>> {
     let title = chat["title"]
         .as_str()
         .or_else(|| chat["name"].as_str())
         .unwrap_or("Conversation");
     let mut body = String::new();
+    let mut decisions = std::collections::BTreeSet::new();
     for message in messages(chat)? {
         let role = match message["author"]["role"]
             .as_str()
@@ -72,14 +73,26 @@ fn render(chat: &Value) -> io::Result<Option<(String, String)>> {
                     .collect::<Vec<_>>()
                     .join("\n")
             });
+        let text = crate::privacy::public_text(text);
         if text.trim().is_empty() {
             continue;
         }
         body.push_str(&format!("\n## {role}\n\n"));
+        let mut fence = crate::text::CodeFence::default();
         for line in text.lines() {
             body.push_str("> ");
             body.push_str(line);
-            body.push('\n')
+            body.push('\n');
+            if capture && role == "User" && !fence.consume(line) {
+                let trimmed = line.trim();
+                if let Some(value) = ["Decision:", "Решение:", "- [decision] "]
+                    .iter()
+                    .find_map(|p| trimmed.strip_prefix(p))
+                    && !value.trim().is_empty()
+                {
+                    decisions.insert(value.trim().to_owned());
+                }
+            }
         }
     }
     if body.is_empty() {
@@ -90,11 +103,22 @@ fn render(chat: &Value) -> io::Result<Option<(String, String)>> {
         .find_map(|key| chat[*key].as_str())
         .unwrap_or(&body);
     let id = Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes());
+    if !decisions.is_empty() {
+        body.push_str("\n## Decisions\n");
+        for decision in decisions {
+            body.push_str(&format!("- [decision] {decision}\n"));
+        }
+    }
     Ok(Some((
         format!("chat-{id}.md"),
         format!(
             "---\ntype: conversation\n---\n# {}\n{body}",
-            title.replace(['\r', '\n'], " ")
+            if crate::privacy::sensitive(title) {
+                "Conversation"
+            } else {
+                title
+            }
+            .replace(['\r', '\n'], " ")
         ),
     )))
 }
@@ -102,12 +126,17 @@ fn render(chat: &Value) -> io::Result<Option<(String, String)>> {
 pub fn run(config: &Path, args: &[String]) -> io::Result<()> {
     let [file, flag, folder, rest @ ..] = args else {
         return Err(io::Error::other(
-            "Use import-chats FILE --into FOLDER [--dry-run]",
+            "Use import-chats FILE --into FOLDER [--capture-decisions] [--dry-run]",
         ));
     };
-    if flag != "--into" || !(rest.is_empty() || rest == ["--dry-run"]) || folder.trim().is_empty() {
+    let dry = rest.iter().any(|v| v == "--dry-run");
+    let capture = rest.iter().any(|v| v == "--capture-decisions");
+    if flag != "--into"
+        || rest.len() != usize::from(dry) + usize::from(capture)
+        || folder.trim().is_empty()
+    {
         return Err(io::Error::other(
-            "Use import-chats FILE --into FOLDER [--dry-run]",
+            "Use import-chats FILE --into FOLDER [--capture-decisions] [--dry-run]",
         ));
     }
     let vaults: Vaults =
@@ -121,9 +150,9 @@ pub fn run(config: &Path, args: &[String]) -> io::Result<()> {
     let mut skipped = 0;
     let mut seen = HashSet::new();
     for chat in chats {
-        if let Some((name, content)) = render(chat)?
+        if let Some((name, content)) = render(chat, capture)?
             && seen.insert(name.clone())
-            && vaults.import_new(&format!("{folder}/{name}"), &content, !rest.is_empty())?
+            && vaults.import_new(&format!("{folder}/{name}"), &content, dry)?
         {
             added += 1
         } else {
@@ -132,11 +161,25 @@ pub fn run(config: &Path, args: &[String]) -> io::Result<()> {
     }
     println!(
         "{} {added} conversations, skipped {skipped}",
-        if rest.is_empty() {
-            "Imported"
-        } else {
-            "Would import"
-        }
+        if !dry { "Imported" } else { "Would import" }
     );
     Ok(())
+}
+
+#[test]
+fn capture_only_marked_user_decisions_without_secrets() {
+    let chat = serde_json::json!({"chat_messages":[
+        {"sender":"human","text":"Decision: local storage\nDecision: local storage\nDecision: password=unsafe\n<private>secret note</private>\n```\nDecision: example\n```"},
+        {"sender":"assistant","text":"Decision: cloud storage"}]});
+    let (_, body) = render(&chat, true).unwrap().unwrap();
+    assert_eq!(body.matches("- [decision]").count(), 1);
+    assert!(body.contains("- [decision] local storage"));
+    assert!(!body.contains("unsafe") && !body.contains("secret note"));
+    assert!(
+        !render(&chat, false)
+            .unwrap()
+            .unwrap()
+            .1
+            .contains("## Decisions")
+    );
 }

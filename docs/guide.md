@@ -117,12 +117,69 @@ content and malformed notes, and check indexed links.
 - Add `from:2026-12-01 until:2026-12-31` to a fact to specify inclusive validity. Both bounds are
   optional. Undated facts match any `valid_at` date in `search_facts` and `build_context`.
 
+### Short answers and memory controls
+
+Start with `search_vault` and `{"query":"train","level":"L0","max_chars":800}`. Follow a path with
+`get_file`. Both tools accept the same optional levels. The default stays L2.
+
+| Level | What the assistant receives |
+| --- | --- |
+| L0 | One sentence, up to 180 characters. Search favors a literal match when available. |
+| L1 | The sentence plus up to six headings or marked facts from the selected text. |
+| L2 | The original search passage or the requested note, section or lines. |
+
+These are extracts. They need no extra model. A short extract may miss a qualification. Open L2
+before quoting or editing. `max_chars` limits the combined search response or the selected file
+content after extraction. It counts Unicode characters, not model tokens. It can cut a result short.
+
+Add `permalink: main/trains` to YAML and refresh the index. Use
+`{"filepath":"memory://main/trains"}` with `get_file`. Keep that field unchanged when moving a note.
+Duplicate or stale links require a refresh or a unique value.
+
+For separate memories, call `remember` with write access. Use a single-valued key for each decision.
+
+```json
+{"scope":"project","owner":"travel","key":"station","value":"Central","source":"plans.md"}
+```
+
+Call `recall_memory` with the same scope, owner and key. Set `history:true` for the complete
+timeline. Scopes are `user`, `project` and `agent`. Owner and key accept letters, numbers,
+underscores and hyphens. They are lowercased. Equal values share sources. Different values raise a
+conflict until you confirm a replacement with `action:correct` or remove one with `action:reject`.
+Comparisons use exact values for the same key. They do not infer contradictions in prose.
+
+The first vault holds append-only Markdown records under `.memok-memory/<scope>/<owner>/<key>.md`.
+Keep that hidden folder in Git if you want to synchronize it. MemOk excludes the memory folder from
+vault scans even if an ignore rule includes it. Scopes organize information. Anyone with direct
+vault access can still read the files.
+
+Use `search_feedback` with write access and `{"query":"train","filepath":"plans.md","rating":"up"}`.
+Use `down` or `clear` to demote or reset. Votes reorder existing candidates for the same trimmed,
+case-folded query in indexed search. They preserve filters and the configured reranking budget.
+Votes use hashed queries and paths in the local `search-feedback.sqlite3` file. A path change
+requires a new vote.
+
+### Private text
+
+Wrap sensitive passages in literal `<private>` and `</private>` tags. An unmatched opening tag hides
+the rest. MemOk also filters lines resembling passwords, API keys and bearer tokens. This heuristic
+can miss secrets or hide legitimate text. Keep real credentials outside the vault. Edit protected
+notes locally. MemOk blocks whole-file replacement and section edits on these notes.
+
+Run `memok reindex` after upgrading, before serving searches. Filtering does not erase source files,
+Git history, old vector caches or copies already sent elsewhere. Imported chats omit hidden content
+from new files. Existing imports are never overwritten.
+
 ### Import ChatGPT and Claude exports
 
 Preview with `memok import-chats conversations.json --into Chats --dry-run`. Remove `--dry-run` to
 create Markdown files. MemOk imports user and assistant text from the active ChatGPT branch or
 Claude messages. It skips existing destinations. Check your Git and embedding settings first.
 Imported text can reach a Git remote or a configured remote embedding service.
+
+Add `--capture-decisions` to extract unique user lines starting with `Decision:`, `Решение:` or
+`- [decision]` into a Decisions section. It skips code fences and assistant suggestions. The next
+index refresh makes them available to `search_facts`. MemOk does not monitor live chats.
 
 ### Structured notes
 
@@ -241,6 +298,10 @@ settings.
 | List configured vaults | `memok vaults` |
 | Check the installed version and latest GitHub release | `memok version` |
 | Show release downloads and update instructions | `memok update` |
+
+Press Enter to search. Expand a long passage to read the entire match. The time beside the result
+count includes the local HTTP request. Average search time measures server searches over the current
+and previous 23 UTC hours.
 
 The dashboard lets you search, start indexing, run a safe rebuild, and prune stale index entries. It
 exposes aggregate search metrics at `/metrics`. The dashboard refreshes its shared inventory

@@ -208,6 +208,9 @@ impl Vaults {
             .add_custom_ignore_filename(".memokignore")
             .sort_by_file_name(std::ffi::OsStr::cmp)
             .filter_entry(move |entry| {
+                if entry.depth() == 1 && entry.file_name() == crate::memory::DIRECTORY {
+                    return false;
+                }
                 entry.depth() == 0
                     || !entry.file_type().is_some_and(|ty| ty.is_dir())
                     || !excluded
@@ -319,29 +322,6 @@ impl Vaults {
                 });
                 Ok(crate::knowledge::infer(notes)?.to_string())
             }
-            "get_file" => {
-                let path = filepath()?;
-                match self.bytes(path) {
-                    Ok(bytes) => {
-                        let revision = (args["include_checksum"] == true).then(|| checksum(&bytes));
-                        let note = decode_note(bytes);
-                        let content = crate::knowledge::read_slice(&note, args)?;
-                        if let Some(hash) = revision {
-                            Ok(json!({"content":content,"checksum":hash}).to_string())
-                        } else {
-                            if content.len() == note.len() {
-                                Ok(note)
-                            } else {
-                                Ok(content.to_owned())
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        Ok(format!("File not found: {path}"))
-                    }
-                    Err(error) => Err(error),
-                }
-            }
             "get_files_batch" => {
                 let paths = args["filepaths"]
                     .as_array()
@@ -438,6 +418,56 @@ impl Vaults {
         }
     }
 
+    pub(crate) fn get_file(
+        &self,
+        args: &Value,
+        config: Option<&crate::index::Config>,
+    ) -> io::Result<String> {
+        let input = string(args, "filepath")?;
+        let link = input.strip_prefix("memory://");
+        let resolved;
+        let path = if let Some(link) = link {
+            let config = config.ok_or_else(|| io::Error::other("Permalinks require an index"))?;
+            resolved = crate::index::resolve_link(config, self, link)?;
+            &resolved
+        } else {
+            input
+        };
+        match self.bytes(path) {
+            Ok(bytes) => {
+                let revision = (args["include_checksum"] == true).then(|| checksum(&bytes));
+                let note = decode_note(bytes);
+                if let Some(expected) = link
+                    && crate::knowledge::Knowledge::from(note.as_str())
+                        .fields
+                        .get("permalink")
+                        .and_then(Value::as_str)
+                        != Some(expected)
+                {
+                    return Err(io::Error::other("Stale permalink. Refresh the index."));
+                }
+                let content = crate::knowledge::read_slice(&note, args)?;
+                let level = crate::summary::Level::parse(args)?;
+                let content = if level != crate::summary::Level::Full {
+                    level.extract(content, "")
+                } else if content.len() == note.len() {
+                    note
+                } else {
+                    content.to_owned()
+                };
+                let content = crate::summary::bound(content, args)?;
+                if let Some(hash) = revision {
+                    Ok(json!({"content":content,"checksum":hash}).to_string())
+                } else {
+                    Ok(content)
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(format!("File not found: {path}"))
+            }
+            Err(error) => Err(error),
+        }
+    }
     pub(crate) fn read(&self, input: &str) -> io::Result<String> {
         Ok(decode_note(self.bytes(input)?))
     }
@@ -564,6 +594,11 @@ fn replace_file(
     let (parent, name) = parent_and_name(directory, &path)?;
     let metadata = match parent.symlink_metadata(name) {
         Ok(metadata) if metadata.is_file() => {
+            if crate::privacy::sensitive(&parent.read_to_string(name)?) {
+                return Err(io::Error::other(
+                    "This note has hidden content. Edit it in your local editor.",
+                ));
+            }
             parent.open_with(name, OpenOptions::new().write(true))?;
             Some(metadata)
         }
@@ -655,6 +690,7 @@ fn decode_note(bytes: Vec<u8>) -> String {
             .map(|chunk| chunk.valid())
             .collect()
     });
+    let text = crate::privacy::public_text(text);
     if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {

@@ -93,16 +93,27 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
                 "Pass --vault PATH for non-interactive setup",
             ));
         }
-        println!("MemOk setup");
+        let ru = crate::menu::russian(path);
+        let t = |en: &'static str, ru_label: &'static str| if ru { ru_label } else { en };
+        println!("{}", t("MemOk setup", "Настройка MemOk"));
         loop {
-            let input = prompt("Obsidian vault path (blank to finish)", "")?;
+            let input = prompt(
+                t(
+                    "Obsidian vault path (blank to finish)",
+                    "Путь к хранилищу Obsidian (Enter для завершения)",
+                ),
+                "",
+            )?;
             if input.is_empty() {
                 break;
             }
             vaults.push(vault(&input)?);
         }
         let database = prompt(
-            "Index backend (sqlite, qdrant, postgres)",
+            t(
+                "Index backend (sqlite, qdrant, postgres)",
+                "База данных (sqlite, qdrant, postgres)",
+            ),
             config["index"]["backend"]
                 .as_str()
                 .ok_or_else(|| io::Error::other("Expected a string for index.backend"))?,
@@ -115,7 +126,13 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
             } else {
                 "postgres_url"
             };
-            let entered = prompt("Database URL (blank to keep current URL)", "")?;
+            let entered = prompt(
+                t(
+                    "Database URL (blank to keep current URL)",
+                    "Адрес базы данных (Enter сохранит текущий)",
+                ),
+                "",
+            )?;
             let url = if entered.is_empty() {
                 config["index"][url_key]
                     .as_str()
@@ -130,26 +147,29 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
             config["index"][url_key] = value(url);
         }
         config["ollama"]["model"] = value(prompt(
-            "Embedding model (Ollama name, local:minilm, local:e5-small or SQLite none)",
+            t(
+                "Embedding model (Ollama name, local:minilm, local:e5-small or SQLite none)",
+                "Модель поиска (имя Ollama, local:minilm, local:e5-small или none для SQLite)",
+            ),
             config["ollama"]["model"].as_str().unwrap_or_default(),
         )?);
         if crate::ollama::uses_ollama(config["ollama"]["model"].as_str().unwrap_or_default()) {
             let ollama = prompt(
-                "Ollama URL",
+                t("Ollama URL", "Адрес Ollama"),
                 config["ollama"]["url"].as_str().unwrap_or_default(),
             )?;
             config["ollama"]["url"] = value(web_url(&ollama)?);
         }
         if database == "postgres" {
             config["index"]["search_language"] = value(prompt(
-                "PostgreSQL search language",
+                t("PostgreSQL search language", "Язык поиска PostgreSQL"),
                 config["index"]["search_language"]
                     .as_str()
                     .unwrap_or("russian"),
             )?);
         }
         let port = prompt(
-            "Dashboard port",
+            t("Dashboard port", "Порт дашборда"),
             &config["dashboard"]["port"]
                 .as_integer()
                 .unwrap_or(8765)
@@ -157,18 +177,37 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
         )?;
         config["dashboard"]["port"] =
             value(i64::from(port.parse::<u16>().map_err(io::Error::other)?));
-        println!("Excluded directories: {}", config["excluded_directories"]);
+        println!(
+            "{}: {}",
+            t("Excluded directories", "Исключённые папки"),
+            config["excluded_directories"]
+        );
         let archive = prompt(
-            "New exclusion (blank to keep all exclusions, - to clear)",
+            t(
+                "New exclusion (blank to keep all exclusions, - to clear)",
+                "Исключить папку (Enter сохранит список, - очистит его)",
+            ),
             "",
         )?;
         update_exclusions(&mut config, &archive)?;
-        check = yes("Check the embedding model and database now?")?;
+        check = yes(t(
+            "Check the embedding model and database now?",
+            "Проверить модель и базу данных сейчас?",
+        ))?;
         for client in Client::ALL {
-            if yes(&format!("Connect {client}?"))? {
+            let question = if ru {
+                format!("Подключить {client}?")
+            } else {
+                format!("Connect {client}?")
+            };
+            if yes(&question)? {
                 clients.push((
                     client,
-                    yes(&format!("Allow {client} to modify Obsidian notes?"))?,
+                    yes(&if ru {
+                        format!("Разрешить {client} изменять заметки Obsidian?")
+                    } else {
+                        format!("Allow {client} to modify Obsidian notes?")
+                    })?,
                 ));
             }
         }
@@ -311,8 +350,8 @@ fn prompt(label: &str, default: &str) -> io::Result<String> {
 
 fn yes(label: &str) -> io::Result<bool> {
     Ok(matches!(
-        prompt(label, "y/N")?.to_ascii_lowercase().as_str(),
-        "y" | "yes"
+        prompt(label, "y/N")?.to_lowercase().as_str(),
+        "y" | "yes" | "д" | "да"
     ))
 }
 

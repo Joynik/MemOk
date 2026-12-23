@@ -156,3 +156,21 @@ test('SQLite text-only mode offers only keyword search', async () => {
   assert.equal(mode.value, 'keyword');
   assert.deepEqual(mode.options.filter(option => !option.disabled).map(option => option.value), ['keyword']);
 });
+
+test('Enter searches and short excerpts stay intact while long ones expand', async () => {
+  const {get,setSearchReply}=await dashboard();
+  get('search-query').value='rail';
+  const long='🚉'.repeat(230);
+  setSearchReply({results:[
+    {path:'short.md',similarity:1,content:'Train'},
+    {path:'long.md',similarity:0.9,content:long}
+  ]});
+  await get('search-query').events.keydown[0]({key:'Enter'});
+  const [shortCard,longCard]=get('search-results').children;
+  assert.equal(shortCard.children[3].textContent,'Train');
+  assert.equal(longCard.children[3].textContent,'🚉'.repeat(200)+'…');
+  longCard.children[4].events.click[0]();
+  assert.equal(longCard.children[3].textContent,long);
+  longCard.children[4].events.click[0]();
+  assert.equal(longCard.children[3].textContent,'🚉'.repeat(200)+'…');
+});

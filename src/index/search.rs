@@ -21,6 +21,7 @@ pub struct Search<'a> {
     vault_filter: &'a str,
     expand: bool,
     explain: bool,
+    level: crate::summary::Level,
 }
 
 #[derive(serde::Serialize)]
@@ -123,6 +124,7 @@ impl<'a> Search<'a> {
             minimum,
             roots,
             vault_filter,
+            level: crate::summary::Level::parse(args)?,
             explain: args["explain"] == true,
             expand: args["graph_expand"] == true,
         })
@@ -158,6 +160,18 @@ impl<'a> Search<'a> {
     fn render(&self, hits: Vec<Hit>, mut notes: GraphNotes, multiple_vaults: bool) -> String {
         let mut sources = Vec::new();
         let mut parts = Vec::new();
+        let query = if self.level == crate::summary::Level::Full {
+            String::new()
+        } else {
+            crate::text::fold(self.query)
+        };
+        let preview = |text: &str| {
+            if self.level == crate::summary::Level::Full {
+                compact_preview(text)
+            } else {
+                self.level.extract(text, &query)
+            }
+        };
         for hit in hits {
             let mut heading = format!("**{}**", hit.path);
             if multiple_vaults
@@ -190,7 +204,7 @@ impl<'a> Search<'a> {
             parts.push(format!(
                 "{heading} _(similarity: {:.2})_\n\n{}\n",
                 hit.score,
-                compact_preview(&hit.preview)
+                preview(&hit.preview)
             ));
             sources.push((hit.vault, hit.path));
         }
@@ -202,12 +216,12 @@ impl<'a> Search<'a> {
             notes.retain(|(root, _), _| self.roots.contains(root));
             let mut neighbors = Vec::new();
             for (note, via) in expand_links(&notes, &sources, 1, multiple_vaults) {
-                let preview = &notes[note].preview;
+                let linked = &notes[note].preview;
                 neighbors.push(format!(
                     "**{}** _(linked via {})_\n\n{}\n",
                     note.1,
                     via.1,
-                    compact_preview(preview)
+                    preview(linked)
                 ));
             }
             if !neighbors.is_empty() {
@@ -236,7 +250,7 @@ pub fn search(
     path: &std::path::Path,
 ) -> io::Result<String> {
     if args["query"].as_str().unwrap_or_default().trim().is_empty() {
-        return Ok("Please provide a search query.".into());
+        return crate::summary::bound("Please provide a search query.".into(), args);
     }
     let boolean = args["mode"] == "boolean" || args.get("folder").is_some();
     if boolean
@@ -248,7 +262,7 @@ pub fn search(
     }
     let mut search = Search::for_config(config, vaults, args)?;
     if search.roots.is_empty() {
-        return Ok(search.no_vaults());
+        return crate::summary::bound(search.no_vaults(), args);
     }
     let hits = if boolean {
         search.mode = "boolean";
@@ -264,7 +278,7 @@ pub fn search(
     } else {
         BTreeMap::new()
     };
-    Ok(search.render(hits, notes, vaults.roots().len() > 1))
+    crate::summary::bound(search.render(hits, notes, vaults.roots().len() > 1), args)
 }
 
 pub fn tracked_search(
@@ -273,7 +287,7 @@ pub fn tracked_search(
     path: &std::path::Path,
 ) -> io::Result<Vec<Hit>> {
     let started = std::time::Instant::now();
-    let outcome = search_hits(config, search);
+    let outcome = search_hits(config, search, path);
     if let Err(error) = crate::search_metrics::record(
         path,
         &config.index.backend,
@@ -286,7 +300,11 @@ pub fn tracked_search(
     outcome
 }
 
-fn search_hits(config: &Config, search: &Search<'_>) -> io::Result<Vec<Hit>> {
+fn search_hits(
+    config: &Config,
+    search: &Search<'_>,
+    path: &std::path::Path,
+) -> io::Result<Vec<Hit>> {
     if search.roots.is_empty() {
         return Ok(vec![]);
     }
@@ -301,6 +319,10 @@ fn search_hits(config: &Config, search: &Search<'_>) -> io::Result<Vec<Hit>> {
         candidates.limit = search
             .limit
             .max(config.ollama.rerank_candidates.clamp(1, 100));
+    }
+    let votes = super::feedback::load(path, search.query).unwrap_or_default();
+    if model.is_none() && !votes.is_empty() {
+        candidates.limit = candidates.limit.max(20);
     }
     let hits = match config.index.backend.as_str() {
         "sqlite" => {
@@ -325,6 +347,7 @@ fn search_hits(config: &Config, search: &Search<'_>) -> io::Result<Vec<Hit>> {
             ollama.relevance(model, search.query, &hit.preview)
         });
     }
+    super::feedback::apply(&votes, &mut hits);
     hits.truncate(search.limit);
     Ok(hits)
 }

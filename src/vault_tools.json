@@ -21,7 +21,7 @@
       "properties": {
         "filepath": {
           "type": "string",
-          "description": "File path relative to vault root"
+          "description": "File path relative to vault root or memory:// followed by a unique YAML permalink"
         },
         "section": {
           "type": "string"

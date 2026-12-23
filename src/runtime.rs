@@ -366,6 +366,14 @@ pub fn open_uri(uri: &str) -> io::Result<()> {
 }
 
 pub fn stop_mcp(config: &Path) -> io::Result<usize> {
+    mcp_sessions(config, true)
+}
+
+pub fn mcp_running(config: &Path) -> io::Result<bool> {
+    Ok(mcp_sessions(config, false)? > 0)
+}
+
+fn mcp_sessions(config: &Path, stop: bool) -> io::Result<usize> {
     let mut stopped = 0;
     for entry in fs::read_dir(directory(config)?)? {
         let entry = entry?;
@@ -377,12 +385,16 @@ pub fn stop_mcp(config: &Path) -> io::Result<usize> {
         let path = entry.path();
         match request(&path, b'P')? {
             Some(reply) if reply == "MCP" => {
+                if !stop {
+                    return Ok(1);
+                }
                 if request(&path, b'S')?.as_deref() == Some("OK") {
                     stopped += 1;
                 }
             }
             Some(_) => {}
-            None => remove_stale(&path)?,
+            None if stop => remove_stale(&path)?,
+            None => {}
         }
     }
     Ok(stopped)

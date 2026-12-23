@@ -1,3 +1,5 @@
+mod feedback;
+pub use feedback::rate;
 mod encoder;
 mod facts;
 mod query;
@@ -15,14 +17,16 @@ mod sync;
 pub(crate) use crate::config::{Config, Settings, WatchMode, load};
 use crate::{text::passages, vault::Vaults};
 use graph::{GraphNote, GraphNotes};
-pub use graph::{connections, context, doctor};
+pub use graph::{connections, context, doctor, resolve_link};
 pub use qdrant::Qdrant;
 pub use search::{Hit, Search, search, tracked_search};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
 };
-pub(crate) use sync::{SyncReport, lock, sync, sync_locked, sync_notes, sync_vaults};
+pub(crate) use sync::{
+    SyncReport, lock, sync, sync_interactive, sync_locked, sync_notes, sync_vaults,
+};
 
 const PASSAGE_BATCH: usize = 64;
 

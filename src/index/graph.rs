@@ -54,6 +54,34 @@ pub(super) fn graph_notes(config: &Config, vaults: &Vaults) -> io::Result<GraphN
     Ok(notes)
 }
 
+pub fn resolve_link(config: &Config, vaults: &Vaults, link: &str) -> io::Result<String> {
+    if link.is_empty() {
+        return Err(io::Error::other("Empty permalink"));
+    }
+    let candidates = if config.index.backend == "sqlite" {
+        let roots = super::search::selected_roots(vaults, "");
+        super::sqlite::Store::connect(&config.index)?.permalinks(&roots, link)?
+    } else {
+        graph_notes(config, vaults)?
+            .into_iter()
+            .filter(|(_, note)| {
+                note.knowledge
+                    .fields
+                    .get("permalink")
+                    .and_then(Value::as_str)
+                    == Some(link)
+            })
+            .map(|((_, path), _)| path)
+            .take(2)
+            .collect()
+    };
+    match candidates.as_slice() {
+        [path] => Ok(path.clone()),
+        [] => Err(io::Error::other("Unknown permalink. Refresh the index.")),
+        _ => Err(io::Error::other("Ambiguous permalink")),
+    }
+}
+
 fn aliases(
     notes: &GraphNotes,
     multiple_vaults: bool,
