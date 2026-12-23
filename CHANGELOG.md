@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.0 — 2026-12-23
+
 ### Added
 
 - Connect or disconnect Antigravity or all supported clients from the CLI or menu.
