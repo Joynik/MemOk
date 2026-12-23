@@ -34,6 +34,7 @@ pub fn search_facts(config: &Config, vaults: &Vaults, args: &Value) -> io::Resul
     let folder = args["folder"].as_str().unwrap_or_default();
     let hybrid = mode == "hybrid" && !config.text_only();
     let terms = super::search::lexical_terms(query, hybrid);
+    let require_all = super::search::require_all_terms(&config.ollama.model, mode);
     let weight = super::search::lexical_weight(&config.ollama.model, terms.len());
     let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 100) as usize;
     let mut scored = Vec::new();
@@ -66,11 +67,14 @@ pub fn search_facts(config: &Config, vaults: &Vaults, args: &Value) -> io::Resul
                         .split(|c: char| !c.is_alphanumeric())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    return terms
+                    let matched = terms
                         .iter()
                         .filter(|t| words.contains(t.trim_matches(|c: char| !c.is_alphanumeric())))
-                        .count() as f64
-                        / terms.len() as f64;
+                        .count();
+                    if require_all && matched < terms.len() {
+                        return 0.;
+                    }
+                    return matched as f64 / terms.len() as f64;
                 }
                 terms
                     .iter()

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="322" viewBox="0 0 1080 322" role="img" aria-labelledby="title desc">
+  <title id="title">One question, one note, in your own words</title>
+  <desc id="desc">You ask where to find a backup. MemOk connects that question to the phrase “a second copy” in your travel notes.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#102234"/><stop offset="1" stop-color="#142f39"/>
+    </linearGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#a6ddd5" opacity=".17"/>
+    </pattern>
+    <linearGradient id="link">
+      <stop stop-color="#aebafb"/><stop offset="1" stop-color="#5de4c2"/>
+    </linearGradient>
+  </defs>
+  <rect width="1080" height="322" rx="24" fill="url(#bg)"/>
+  <rect width="1080" height="322" rx="24" fill="url(#dots)"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <g fill="none" stroke="url(#link)" stroke-width="2.5">
+      <path d="M366 165 C455 165 433 80 517 80 S574 165 662 165" opacity=".45"/>
+      <path d="M366 165 C455 165 433 246 517 246 S574 165 662 165" opacity=".45"/>
+      <path d="M366 165H663" stroke-width="4"/>
+    </g>
+    <g fill="#96afc9"><circle cx="517" cy="80" r="5"/><circle cx="517" cy="246" r="5"/></g>
+    <path d="M51 95H352Q371 95 371 114V212Q371 231 352 231H97L68 255V231H51Q32 231 32 212V114Q32 95 51 95" fill="#253953" stroke="#859edb" stroke-width="1.5"/>
+    <text x="56" y="130" fill="#c2ceff" font-size="15" font-weight="bold" letter-spacing="2">YOU ASK</text>
+    <text x="56" y="172" fill="#f8faff" font-size="26" font-weight="bold">Where’s the backup</text>
+    <text x="56" y="205" fill="#f8faff" font-size="26" font-weight="bold">of my travel photos?</text>
+    <circle cx="517" cy="165" r="57" fill="#112e38" stroke="#5de4c2" stroke-width="2"/>
+    <circle cx="517" cy="165" r="48" fill="#64edc6"/>
+    <path d="M494 182V148L517 170L540 148V182" stroke="#143044" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <g transform="rotate(3 844 162)"><rect x="651" y="56" width="383" height="212" rx="15" fill="#75d9c6"/></g>
+    <rect x="650" y="54" width="390" height="212" rx="15" fill="#f8faf6"/>
+    <path d="M678 79H692L699 86V103H678Z M692 79V86H699" stroke="#19745e" stroke-width="2" fill="none" stroke-linejoin="round"/>
+    <text x="712" y="98" font-size="18" font-weight="bold" fill="#19745e">Trips / Iceland.md</text>
+    <path d="M677 121H1013" stroke="#c9d9d4"/>
+    <rect x="677" y="139" width="184" height="31" fill="#a6f3d9" rx="5"/>
+    <text x="680" y="163" font-size="25" fill="#193144">A second copy of</text>
+    <text x="680" y="198" font-size="25" fill="#193144">the pictures is on the</text>
+    <text x="680" y="233" font-size="25" fill="#193144" font-weight="bold">blue drive in my desk.</text>
+  </g>
+</svg>

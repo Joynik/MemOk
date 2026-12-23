@@ -12,7 +12,7 @@ fn open() -> io::Result<Connection> {
     Ok(db)
 }
 
-type Snapshot = BTreeMap<String, [u8; 32]>;
+pub(super) type Snapshot = BTreeMap<String, [u8; 32]>;
 pub(crate) enum Journal {
     Live,
     Pending(Vec<(String, Snapshot)>),
@@ -36,13 +36,13 @@ impl Journal {
         previous: bool,
         mut write: impl FnMut(&str, &str, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut hashes = BTreeMap::new();
-        sync_notes(vaults, root, previous, |path, body| {
-            let hash: [u8; 32] = Sha256::digest(body.as_bytes()).into();
-            write(path, body, &hash)?;
-            hashes.insert(path.to_owned(), hash);
-            Ok(())
+        let hashes = scan(vaults, root, previous, |path, body, hash| {
+            write(path, &body, &hash)
         })?;
+        self.save(root, hashes)
+    }
+
+    pub(super) fn save(&mut self, root: &Path, hashes: Snapshot) -> io::Result<()> {
         let vault = root.canonicalize()?.to_string_lossy().into_owned();
         match self {
             Self::Live => record(&mut open()?, &vault, hashes).map_err(io::Error::other),
@@ -52,6 +52,22 @@ impl Journal {
             }
         }
     }
+}
+
+pub(super) fn scan(
+    vaults: &Vaults,
+    root: &Path,
+    previous: bool,
+    mut write: impl FnMut(&str, String, [u8; 32]) -> io::Result<()>,
+) -> io::Result<Snapshot> {
+    let mut hashes = Snapshot::new();
+    sync_notes(vaults, root, previous, |path, body| {
+        let hash = Sha256::digest(body.as_bytes()).into();
+        write(path, body, hash)?;
+        hashes.insert(path.to_owned(), hash);
+        Ok(())
+    })?;
+    Ok(hashes)
 }
 
 fn record(db: &mut Connection, vault: &str, hashes: Snapshot) -> rusqlite::Result<()> {

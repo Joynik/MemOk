@@ -54,7 +54,13 @@ pub(super) fn lexical_terms(query: &str, hybrid: bool) -> Vec<String> {
     terms
 }
 
-// E5 scores occupy a narrow range. Keep a single literal hit from dominating a long question.
+// A single word match is weak evidence for a multi-word E5 query.
+// Let meaning carry partial matches and reserve the text bonus for complete matches.
+pub(super) fn require_all_terms(model: &str, mode: &str) -> bool {
+    model == "local:e5-small" && mode == "hybrid"
+}
+
+// E5 scores occupy a narrow range. Cap the influence of lexical matches.
 pub(super) fn lexical_weight(model: &str, terms: usize) -> f64 {
     if model == "local:e5-small" {
         0.05 / terms.max(1) as f64

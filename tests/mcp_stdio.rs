@@ -985,3 +985,70 @@ fn rejected_migration_does_not_report_removals() {
     );
     assert_eq!(delta["changes"], json!([]));
 }
+
+#[test]
+fn sqlite_batches_keep_passages_with_their_notes_and_isolate_bad_rows() {
+    let home = sqlite_fixture();
+    rebuild(&home);
+    let db = rusqlite::Connection::open(home.path().join(".config/memok/memok.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_one BEFORE INSERT ON notes WHEN new.path='sample33.md'
+        BEGIN SELECT RAISE(ABORT,'bad row'); END;",
+    )
+    .unwrap();
+    for i in 0..70 {
+        fs::write(
+            home.path().join(format!("vault/sample{i}.md")),
+            format!("# Entry\nmarker{i}.\n\n## Details\nmarker{i}."),
+        )
+        .unwrap();
+    }
+    let result = Command::new(BIN)
+        .env("HOME", home.path())
+        .arg("reindex")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("sample33.md"));
+    let count = || {
+        db.query_row("SELECT count(DISTINCT n.id) FROM notes n JOIN parts p ON n.id=p.note
+        WHERE n.path GLOB 'sample*.md' AND instr(p.body,'marker'||substr(n.path,7,length(n.path)-9)||'.')>0",
+        [],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    assert_eq!(count(), 69);
+    db.execute_batch("DROP TRIGGER reject_one").unwrap();
+    rebuild(&home);
+    assert_eq!(count(), 70);
+}
+
+#[test]
+fn sqlite_reports_each_failed_path_once_across_batches() {
+    let home = sqlite_fixture();
+    rebuild(&home);
+    let db = rusqlite::Connection::open(home.path().join(".config/memok/memok.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_samples BEFORE INSERT ON notes WHEN new.path LIKE 'broken%'
+        BEGIN SELECT RAISE(ABORT,'invalid note'); END;",
+    )
+    .unwrap();
+    for i in 0..70 {
+        fs::write(home.path().join(format!("vault/broken{i}.md")), "content").unwrap();
+    }
+    let output = Command::new(BIN)
+        .env("HOME", home.path())
+        .arg("reindex")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    for i in 0..70 {
+        assert_eq!(
+            error
+                .matches(&format!("broken{i}.md: invalid note"))
+                .count(),
+            1,
+            "{error}"
+        );
+    }
+    assert_eq!(error.matches("broken").count(), 70, "{error}");
+}

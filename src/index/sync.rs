@@ -50,7 +50,7 @@ pub fn sync_notes(
     vaults: &Vaults,
     root: &std::path::Path,
     previously_indexed: bool,
-    mut sync: impl FnMut(&str, &str) -> io::Result<()>,
+    mut sync: impl FnMut(&str, String) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let identity = || std::fs::metadata(root).map(|metadata| (metadata.dev(), metadata.ino()));
@@ -61,7 +61,7 @@ pub fn sync_notes(
         match note {
             Ok((path, body)) => {
                 saw_note = true;
-                if let Err(error) = sync(&path, &body) {
+                if let Err(error) = sync(&path, body) {
                     failures.push(format!("{path}: {error}"));
                 }
             }
@@ -132,6 +132,8 @@ pub(crate) fn sync_locked(
     }
     let result = (if config.text_only() {
         Ok(0)
+    } else if config.ollama.model.starts_with("local:") {
+        crate::local_model::dimension(&config.ollama.model)
     } else {
         probe(&config.ollama)
     })

@@ -1,5 +1,7 @@
 # MemOk user guide
 
+[Quick start](../README.md#try-it) · [Commands and MCP tools](reference.md)
+
 ## Set up vaults and clients
 
 MemOk creates `~/.config/memok/config.toml` on first launch. Run `memok config path` to print the

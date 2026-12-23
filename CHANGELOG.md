@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.5.1 — 2026-12-23
+
+### Changed
+
+- Run local models on the CPU on Apple Silicon to reduce peak memory. Skip model startup when
+  indexing needs no new local vectors.
+- Batch short SQLite notes and reuse prepared statements during indexing.
+- Reduce the influence of partial word matches in E5 hybrid searches of SQLite notes and facts.
+
 ## 0.5.0 — 2026-12-23
 
 ### Changed

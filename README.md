@@ -1,108 +1,53 @@
 # MemOk
 
-MemOk lets your AI assistant search and read the Markdown files you keep in local folders. It
-connects to MCP clients such as Codex and Claude Code. You can search for exact text, find related
-files by meaning, or do both in a single query. The browser dashboard lets you search the same
-index, check service health, and rebuild the index. Markdown files remain the source of truth. You
-can share them through Git and keep a separate search index on each machine.
+**Ask your AI assistant about your notes, even when you can’t remember the exact words.**
 
-## Install MemOk
+MemOk helps your assistant find answers in the Markdown files you already keep. Your notes stay in
+their folders. You can open them in Obsidian, edit them in any text editor, or share them through
+Git.
 
-Use Homebrew on Apple Silicon Macs or on ARM64 and x86-64 Linux.
+![You ask where your travel photos are backed up. MemOk finds a note about a second copy on the blue drive in your desk.](docs/assets/recall.svg)
+
+## What can I ask?
+
+- **“Why did we choose this database?”** Find the decision and ask for the note that explains it.
+- **“What changed while I was away?”** Catch up on recent edits across your project notes.
+- **“Where did I write about the train home?”** Find a travel plan even if you called it a rail
+  itinerary.
+
+Try a question in your own language. MemOk includes multilingual search, and you can always ask for
+the original passage to check an answer.
+
+## Try it
+
+You’ll need an existing Obsidian vault and an AI assistant such as Codex or Claude Code. On Apple
+Silicon Macs and Linux (ARM64 or x86-64), install MemOk with [Homebrew](https://brew.sh/).
 
 ```sh
 brew install joynik/tap/memok
+memok init
 ```
 
-If you have a local checkout and a Rust toolchain, you can also build and install it from source.
+Follow the setup prompts. Enter your vault path, keep the local search defaults, and answer `y` for
+your assistant. The first model download is about 480 MiB. For keyword search without the download,
+choose `none` when asked for a model.
 
-```sh
-cargo install --path . --locked
-```
+Restart your assistant. Once MemOk has finished reading your notes, try this prompt.
 
-## Connect your MCP client
+> Find a decision I made recently. Summarize it in one sentence and show me the file it came from.
 
-New installations from this source tree default to SQLite and multilingual E5 Small. MemOk runs both
-locally without Ollama. The first model check or indexing run downloads about 480 MiB of weights.
-After that, the model works offline. Upgrades preserve your current configuration.
+Prefer to browse first? Run `memok dashboard` to search your notes in a browser.
 
-Replace the example path with an existing Obsidian vault containing a `.obsidian` directory.
+## What stays private?
 
-```sh
-memok init --vault /absolute/path/to/vault --check
-memok reindex
-memok connect codex
-```
+MemOk searches on your computer and works offline after setup. Your assistant can read notes in the
+folders you connect. If you use a hosted assistant, it may send retrieved text to its provider.
+Leave write access off unless you want the assistant to edit files.
 
-Restart your client and ask it to find a phrase from a note. Replace `codex` with `claude-code`,
-`claude-desktop`, `opencode`, or `pi` for other clients.
+## Learn more
 
-Run `memok init` to choose another backend or model. Qdrant, PostgreSQL, MiniLM and Ollama remain
-available. For text-only SQLite without a model download, add `--embedding-model none` during
-initial setup. Use [migration](docs/guide.md#change-a-model-or-database) to switch an existing
-index. Run `memok reindex` once after upgrading to populate facts and links.
-
-For clients with a JSON MCP configuration, you can register MemOk manually.
-
-```json
-{
-  "mcpServers": {
-    "memok": {
-      "command": "memok",
-      "args": ["run"]
-    }
-  }
-}
-```
-
-If the client cannot find `memok`, use the absolute path printed by `command -v memok`. Clients get
-read-only access by default. Add `--allow-write` to `memok connect` or to the manual `run` arguments
-to grant write access.
-
-## Terminal commands
-
-| Command | What it does |
-| --- | --- |
-| `memok` | Open the interactive terminal menu. |
-| `memok init` | Configure folders, indexing, and MCP clients. |
-| `memok connect CLIENT`, `memok disconnect CLIENT` | Add or remove an MCP client registration. |
-| `memok run`, `memok stop` | Start the MCP server on standard input and output, or stop local MCP sessions. |
-| `memok status`, `memok logs` | Check service health and read the logs. |
-| `memok vaults` | List the configured folders. |
-| `memok open` | Open selected Markdown files in Obsidian. |
-| `memok dashboard` | Open the dashboard in your browser. |
-| `memok doctor` | Find missing index entries, duplicate notes and unresolved links. |
-| `memok import-chats FILE --into FOLDER [--dry-run]` | Import ChatGPT or Claude JSON as Markdown. |
-| `memok reindex` | Rebuild the search index. |
-| `memok migrate` | Change the database backend or embedding model. |
-| `memok config path`, `memok config edit` | Find or edit the configuration file. |
-| `memok --version`, `memok version`, `memok update` | Print the installed version, check the latest release, or show update instructions. |
-
-Run `memok --help` to see the available flags.
-
-## MCP tools
-
-The table assumes an indexed configuration. Write tools require `--allow-write`. See
-[structured notes](docs/guide.md#structured-notes) for examples of facts, links and edits.
-
-| Tool | What it does |
-| --- | --- |
-| `list_files` | List the files and folders in a directory. |
-| `get_file`, `get_files_batch` | Read files. Single reads support sections, line ranges and checksums. |
-| `simple_search` | Find exact text in the first configured folder. |
-| `recent_changes` | List recently changed Markdown files in the first configured folder. |
-| `search_vault` | Search indexed files by keyword, meaning, or both. |
-| `get_note_connections` | Find related files through indexed Markdown wikilinks. |
-| `list_indexed_notes`, `reindex_vault` | List indexed files or update the index in the background. |
-| `build_context` | Collect indexed facts and links with source paths and line numbers. |
-| `search_facts` | Rank individual facts by text or meaning and filter by date. |
-| `changes`, `doctor` | Resume the scan journal or check vault health. |
-| `infer_schema`, `validate_note` | Suggest common fields and sections, then validate a note. |
-| `edit_note`, `move_note` | Replace a section or unique text, or move a Markdown file with write access. |
-| `write_file`, `append_content` | Write or append to files when the client has write access. |
-
-See the [user guide](docs/guide.md) for database setup, search settings, and index maintenance.
-
-## License
-
-MemOk is licensed under the [Apache License 2.0](LICENSE).
+- [Connect Codex, Claude, OpenCode or Pi](docs/guide.md#set-up-vaults-and-clients)
+- [Choose a search model or database](docs/guide.md#configure-search-and-indexing)
+- [Bring in ChatGPT and Claude conversations](docs/guide.md#import-chatgpt-and-claude-exports)
+- [Install from source and explore commands and tools](docs/reference.md)
+- [See what changed](CHANGELOG.md) · [Apache 2.0 license](LICENSE)

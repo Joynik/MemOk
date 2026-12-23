@@ -105,6 +105,12 @@ pub fn check() -> io::Result<String> {
 }
 pub struct Store(Connection);
 
+struct PendingNote {
+    path: String,
+    body: String,
+    hash: [u8; 32],
+}
+
 impl Store {
     pub fn connect(settings: &Settings) -> io::Result<Self> {
         register()?;
@@ -170,63 +176,148 @@ impl Store {
                     .collect::<rusqlite::Result<BTreeMap<_, _>>>()
                 })
                 .map_err(io::Error::other)?;
-            journal.tracked_notes(vaults, root, !existing.is_empty(), |path, body, hash| {
-                if existing.remove(path).as_deref() == Some(hash) && !force {
-                    return Ok(());
+            // Combine short local notes, but keep Ollama requests isolated per note.
+            let limit = if ollama::uses_ollama(&settings.model) {
+                1
+            } else {
+                super::PASSAGE_BATCH
+            };
+            let mut pending = Vec::with_capacity(limit);
+            let mut bytes = 0;
+            let mut failures = Vec::new();
+            let mut flush = |notes: &mut Vec<PendingNote>| {
+                if notes.is_empty() {
+                    return;
                 }
-                let note = GraphNote::from(body);
-                let graph = serde_json::to_string(&note).map_err(io::Error::other)?;
-                let tx = self.0.transaction().map_err(io::Error::other)?;
-                let id: i64 = tx
-                    .query_row(
-                        "INSERT OR REPLACE INTO notes(vault,path,hash,graph,indexed_at,context)
-                     VALUES(?,?,?,?,?,?) RETURNING id",
-                        params![
-                            vault,
-                            path,
-                            hash,
-                            graph,
-                            jiff::Timestamp::now().to_string(),
-                            note.context_text(path)
-                        ],
-                        |r| r.get(0),
-                    )
-                    .map_err(io::Error::other)?;
-                {
-                    let mut insert = tx
-                        .prepare_cached("INSERT INTO parts(note,body,embedding) VALUES(?,?,?)")
-                        .map_err(io::Error::other)?;
-                    for batch in passages(body).chunks(super::PASSAGE_BATCH) {
-                        let vectors = if dim == 0 {
-                            Vec::new()
-                        } else {
-                            encoder.encode(batch)?
-                        };
-                        for (i, text) in batch.iter().enumerate() {
-                            let bytes = if dim == 0 {
-                                None
-                            } else {
-                                let vector =
-                                    vectors.get(i).filter(|v| v.len() == dim).ok_or_else(|| {
-                                        io::Error::other("Embedding dimension changed")
-                                    })?;
-                                Some(blob(vector))
-                            };
-                            insert
-                                .execute(params![id, text, bytes])
-                                .map_err(io::Error::other)?;
+                let mut write = |batch: &[PendingNote]| {
+                    self.write_notes(vault, batch, (dim != 0).then_some(&mut encoder))?;
+                    *changed += batch.len();
+                    Ok::<_, io::Error>(())
+                };
+                if let Err(error) = write(notes) {
+                    // Only retry row constraints. A full disk or unavailable model
+                    // affects the entire batch, not just the last path scanned.
+                    let constraint = error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<rusqlite::Error>())
+                        .and_then(rusqlite::Error::sqlite_error_code)
+                        == Some(rusqlite::ErrorCode::ConstraintViolation);
+                    if notes.len() == 1 {
+                        failures.push(format!("{}: {error}", notes[0].path));
+                    } else if constraint {
+                        for note in notes.iter() {
+                            if let Err(error) = write(std::slice::from_ref(note)) {
+                                failures.push(format!("{}: {error}", note.path));
+                            }
                         }
+                    } else {
+                        failures.push(format!(
+                            "Batch of {} notes starting at {}: {error}",
+                            notes.len(),
+                            notes[0].path
+                        ));
                     }
                 }
-                tx.commit().map_err(io::Error::other)?;
-                *changed += 1;
-                Ok(())
-            })?;
+                notes.clear();
+            };
+            let hashes =
+                super::journal::scan(vaults, root, !existing.is_empty(), |path, body, hash| {
+                    if existing.remove(path).as_deref() == Some(hash.as_slice()) && !force {
+                        return Ok(());
+                    }
+                    const BYTE_LIMIT: usize = 64 * 1024;
+                    if !pending.is_empty() && bytes + body.len() > BYTE_LIMIT {
+                        flush(&mut pending);
+                        bytes = 0;
+                    }
+                    bytes += body.len();
+                    pending.push(PendingNote {
+                        path: path.into(),
+                        body,
+                        hash,
+                    });
+                    if pending.len() >= limit || bytes >= BYTE_LIMIT {
+                        bytes = 0;
+                        flush(&mut pending);
+                    }
+                    Ok(())
+                });
+            flush(&mut pending);
+            // Do not let a failed tail batch hide earlier scan or write errors.
+            if !failures.is_empty() {
+                if let Err(error) = hashes {
+                    failures.push(error.to_string());
+                }
+                return Err(io::Error::other(failures.join("\n")));
+            }
+            let hashes = hashes?;
             if !existing.is_empty() {
                 self.remove(existing.keys().map(|path| (vault, path.as_str())))?;
             }
-            Ok(())
+            journal.save(root, hashes)
         }))
+    }
+
+    fn write_notes(
+        &mut self,
+        vault: &str,
+        notes: &[PendingNote],
+        mut encoder: Option<&mut super::encoder::Encoder<'_>>,
+    ) -> io::Result<()> {
+        let tx = self.0.transaction().map_err(io::Error::other)?;
+        {
+            let mut add_note = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO notes(vault,path,hash,graph,indexed_at,context)
+            VALUES(?,?,?,?,?,?) RETURNING id",
+                )
+                .map_err(io::Error::other)?;
+            let mut add_part = tx
+                .prepare_cached("INSERT INTO parts(note,body,embedding) VALUES(?,?,?)")
+                .map_err(io::Error::other)?;
+            let mut ids = Vec::with_capacity(notes.len());
+            let stamp = jiff::Timestamp::now().to_string();
+            for note in notes {
+                let data = GraphNote::from(note.body.as_str());
+                let graph = serde_json::to_string(&data).map_err(io::Error::other)?;
+                let id: i64 = add_note
+                    .query_row(
+                        params![
+                            vault,
+                            note.path,
+                            note.hash.as_slice(),
+                            graph,
+                            stamp,
+                            data.context_text(&note.path)
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(io::Error::other)?;
+                ids.push(id);
+            }
+            // Keep only one vector batch alive even for a multi-megabyte note.
+            let mut parts = ids.into_iter().zip(notes).flat_map(|(id, note)| {
+                passages(&note.body).into_iter().map(move |body| (id, body))
+            });
+            loop {
+                let batch: Vec<_> = parts.by_ref().take(super::PASSAGE_BATCH).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let vectors = if let Some(model) = encoder.as_mut() {
+                    Some(model.encode(&batch.iter().map(|(_, text)| *text).collect::<Vec<_>>())?)
+                } else {
+                    None
+                };
+                for (i, (id, body)) in batch.into_iter().enumerate() {
+                    let bytes = vectors.as_ref().map(|v| blob(&v[i]));
+                    add_part
+                        .execute(params![id, body, bytes])
+                        .map_err(io::Error::other)?;
+                }
+            }
+        }
+        tx.commit().map_err(io::Error::other)
     }
 
     fn remove<'a>(&mut self, keys: impl Iterator<Item = (&'a str, &'a str)>) -> io::Result<usize> {
@@ -347,7 +438,16 @@ impl Store {
         settings: &ollama::Settings,
         search: &Search<'_>,
     ) -> io::Result<Vec<Hit>> {
-        let tokens = super::search::lexical_terms(search.query, search.mode == "hybrid");
+        let tokens = if search.mode == "semantic" {
+            Vec::new()
+        } else {
+            super::search::lexical_terms(search.query, search.mode == "hybrid")
+        };
+        let operator = if super::search::require_all_terms(&settings.model, search.mode) {
+            " AND "
+        } else {
+            " OR "
+        };
         let weight = if search.mode == "hybrid" {
             super::search::lexical_weight(&settings.model, tokens.len())
         } else {
@@ -357,12 +457,15 @@ impl Store {
             .into_iter()
             .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
             .collect::<Vec<_>>()
-            .join(" OR ");
+            .join(operator);
         let roots = serde_json::to_string(&search.roots).map_err(io::Error::other)?;
         let vector = if search.mode == "keyword" {
             None
         } else {
-            let populated:bool=self.0.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE vault IN (SELECT value FROM json_each(?)))",[&roots],|row|row.get(0)).map_err(io::Error::other)?;
+            let populated:bool=self.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM notes WHERE vault IN (SELECT value FROM json_each(?)))",
+                [&roots],|row|row.get(0)
+            ).map_err(io::Error::other)?;
             if !populated {
                 return Ok(Vec::new());
             }
@@ -378,6 +481,7 @@ impl Store {
  GROUP BY p.note ORDER BY score DESC,p.note LIMIT ?5)
  SELECT n.vault,n.path,p.body,b.score/(b.score+0.000001) FROM best b JOIN notes n ON n.id=b.note JOIN parts p ON p.id=b.id ORDER BY b.score DESC,n.path"
         } else {
+            // Scan by note ID so SQLite can aggregate without sorting all embeddings.
             "WITH lexical AS MATERIALIZED (
  SELECT rowid AS part, -rank AS relevance FROM words WHERE words MATCH ?1 AND ?2>0
  ), scored AS (
@@ -385,7 +489,7 @@ impl Store {
  coalesce(1-vec_distance_cosine(p.embedding,?3),0) AS similarity,
  coalesce(l.relevance/(l.relevance+0.000001),0) AS keyword
  FROM parts p LEFT JOIN lexical l ON p.id=l.part
- JOIN notes n ON n.id=p.note WHERE n.vault IN (SELECT value FROM json_each(?4))
+ WHERE p.note IN (SELECT id FROM notes WHERE vault IN (SELECT value FROM json_each(?4)))
  ), best AS (
  SELECT id,note,max((1-?2)*similarity+?2*keyword) AS score
  FROM scored GROUP BY note ORDER BY score DESC,note LIMIT ?5)
