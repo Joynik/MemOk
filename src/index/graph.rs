@@ -13,7 +13,7 @@ pub(crate) type GraphNotes = BTreeMap<NoteKey, GraphNote>;
 #[derive(Deserialize, serde::Serialize)]
 pub(crate) struct GraphNote {
     pub(super) preview: String,
-    targets: BTreeSet<String>,
+    pub(super) targets: BTreeSet<String>,
     #[serde(default)]
     pub(super) knowledge: crate::knowledge::Knowledge,
 }
@@ -82,44 +82,66 @@ pub fn resolve_link(config: &Config, vaults: &Vaults, link: &str) -> io::Result<
     }
 }
 
+pub(super) fn names(root: &str, label: &str, multiple: bool) -> impl Iterator<Item = String> {
+    use std::path::Path;
+    let path = Path::new(label);
+    let root = Path::new(root);
+    let relative = if multiple {
+        root.file_name()
+            .and_then(|name| path.strip_prefix(name).ok())
+            .or_else(|| path.strip_prefix(Vaults::identifier(root)).ok())
+            .unwrap_or(path)
+    } else {
+        path
+    };
+    let full = relative.with_extension("");
+    let stem = if full.components().count() > 1 {
+        full.file_name().map(|s| s.to_string_lossy().to_lowercase())
+    } else {
+        None
+    };
+    stem.into_iter()
+        .chain(std::iter::once(full.to_string_lossy().to_lowercase()))
+}
+
 fn aliases(
     notes: &GraphNotes,
     multiple_vaults: bool,
 ) -> std::collections::HashMap<String, Option<&NoteKey>> {
-    use std::path::Path;
-    // Only unambiguous aliases can be followed. A second distinct note
-    // invalidates the alias without allocating a set for every filename.
-    let mut names = std::collections::HashMap::with_capacity(notes.len());
+    let mut aliases = std::collections::HashMap::with_capacity(notes.len());
     for key in notes.keys() {
-        let path = Path::new(&key.1);
-        let relative = if multiple_vaults {
-            let root = Path::new(&key.0);
-            root.file_name()
-                .and_then(|name| path.strip_prefix(name).ok())
-                .or_else(|| path.strip_prefix(Vaults::identifier(root)).ok())
-                .unwrap_or(path)
-        } else {
-            path
-        };
-        let full = relative.with_extension("");
-        let mut add = |name: &Path| {
-            names
-                .entry(name.to_string_lossy().to_lowercase())
+        for name in names(&key.0, &key.1, multiple_vaults) {
+            aliases
+                .entry(name)
                 .and_modify(|slot| {
                     if *slot != Some(key) {
                         *slot = None
                     }
                 })
                 .or_insert(Some(key));
-        };
-        if full.components().count() > 1
-            && let Some(stem) = full.file_name()
-        {
-            add(Path::new(stem))
         }
-        add(&full);
     }
-    names
+    aliases
+}
+
+pub(super) fn neighborhood(
+    config: &Config,
+    vaults: &Vaults,
+    roots: &[String],
+    sources: &[NoteKey],
+    hops: usize,
+) -> io::Result<GraphNotes> {
+    if config.index.backend == "sqlite" {
+        return super::sqlite::Store::connect(&config.index)?.neighborhood(
+            roots,
+            sources,
+            hops,
+            vaults.roots().len() > 1,
+        );
+    }
+    let mut notes = graph_notes(config, vaults)?;
+    notes.retain(|(root, _), _| roots.contains(root));
+    Ok(notes)
 }
 
 pub fn doctor(config: &Config, vaults: &Vaults) -> io::Result<String> {
@@ -226,16 +248,12 @@ pub fn connections(config: Option<&Config>, vaults: &Vaults, args: &Value) -> io
     let (root, path) = vaults.resolve(input)?;
     let label = vaults.label(root, &path);
     let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let sources = [(root.to_string_lossy().into_owned(), label)];
     let notes = config
-        .map(|config| graph_notes(config, vaults))
+        .map(|config| neighborhood(config, vaults, &super::active_roots(vaults), &sources, hops))
         .transpose()?
         .unwrap_or_default();
-    let links = expand_links(
-        &notes,
-        &[(root.to_string_lossy().into_owned(), label)],
-        hops,
-        vaults.roots().len() > 1,
-    );
+    let links = expand_links(&notes, &sources, hops, vaults.roots().len() > 1);
     if links.is_empty() {
         return Ok(format!(
             "No linked notes found for {input}. The note may have no wikilinks, or linked notes are not yet indexed."
@@ -289,15 +307,21 @@ pub fn context(config: &Config, vaults: &Vaults, args: &Value) -> io::Result<Str
         })
         .transpose()?;
     if config.index.backend == "sqlite"
-        && hops == 0
+        && (hops == 0
+            || (result.limit == 1
+                && query.is_empty()
+                && [
+                    "metadata", "tag", "category", "relation", "valid_at", "since", "until",
+                ]
+                .iter()
+                .all(|k| args.get(*k).is_none())))
         && let Some((root, path)) = &source
     {
         let note = super::sqlite::Store::connect(&config.index)?.graph_note(root, path)?;
         result.push(path, None, &note);
         return Ok(result.output);
     }
-    let mut notes = graph_notes(config, vaults)?;
-    notes.retain(|(root, _), _| roots.contains(root));
+    let notes = neighborhood(config, vaults, &roots, source.as_slice(), hops)?;
     if let Some(key) = source {
         let note = notes
             .get(&key)

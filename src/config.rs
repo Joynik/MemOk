@@ -20,6 +20,8 @@ pub struct Settings {
 
 #[derive(Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub memory_auto_accept: bool,
     #[serde(default = "automatic_indexing")]
     pub auto_index: bool,
     #[serde(default)]

@@ -23,6 +23,7 @@ const SCHEMA: &str = "
         dimension integer NOT NULL CHECK (dimension > 0),
         language regconfig NOT NULL
     );
+    ALTER TABLE {schema}.profile ADD COLUMN IF NOT EXISTS signature text;
     CREATE TABLE IF NOT EXISTS {schema}.notes (
         vault text NOT NULL,
         path text NOT NULL,
@@ -83,7 +84,9 @@ impl Store {
         })
     }
 
-    fn initialize(&mut self, model: &str, dimension: i32) -> io::Result<()> {
+    fn initialize(&mut self, settings: &ollama::Settings, dimension: i32) -> io::Result<()> {
+        let model = &settings.model;
+        let signature = settings.profile(dimension as usize);
         let mut tx = self.client.transaction().map_err(db)?;
         tx.batch_execute(&schema_sql(&self.schema, SCHEMA))
             .map_err(db)?;
@@ -99,22 +102,22 @@ impl Store {
             .map_err(db)?;
         }
         tx.execute(
-            &schema_sql(&self.schema, "INSERT INTO {schema}.profile(model,dimension,language) VALUES ($1,$2,$3::text::regconfig)
+            &schema_sql(&self.schema, "INSERT INTO {schema}.profile(model,dimension,language,signature) VALUES ($1,$2,$3::text::regconfig,$4)
                     ON CONFLICT (singleton) DO NOTHING"),
-            &[&model, &dimension, &self.language],
+            &[model, &dimension, &self.language,&signature],
         )
         .map_err(db)?;
         let profile = tx
             .query_one(
                 &schema_sql(
                     &self.schema,
-                    "SELECT model, dimension, language = $1::text::regconfig FROM {schema}.profile",
+                    "SELECT model, dimension,signature, language = $1::text::regconfig FROM {schema}.profile",
                 ),
                 &[&self.language],
             )
             .map_err(db)?;
-        check_profile(&profile, model, dimension)?;
-        if !profile.get::<_, bool>(2) {
+        check_profile(&profile, settings, dimension)?;
+        if !profile.get::<_, bool>(3) {
             tx.execute(&schema_sql(&self.schema, "UPDATE {schema}.notes SET lexemes = setweight(to_tsvector($1::text::regconfig,body),'A')
                 || setweight(to_tsvector('simple',body),'B')"), &[&self.language]).map_err(db)?;
             tx.execute(&schema_sql(&self.schema, "UPDATE {schema}.passages SET lexemes = setweight(to_tsvector($1::text::regconfig,body),'A')
@@ -168,7 +171,7 @@ impl Store {
     ) -> io::Result<SyncReport> {
         let mut encoder = super::encoder::Encoder::new(settings, dimension, force);
         let dimension = i32::try_from(dimension).map_err(io::Error::other)?;
-        self.initialize(&settings.model, dimension)?;
+        self.initialize(settings, dimension)?;
         Ok(sync_vaults(vaults, |root, vault, changed| {
             let mut existing: BTreeMap<String, (Vec<u8>, bool)> = self
                 .client
@@ -184,17 +187,33 @@ impl Store {
                 .map(|row| (row.get(0), (row.get(1), row.get(2))))
                 .collect();
             let previously_indexed = !existing.is_empty();
-            journal.tracked_notes(vaults, root, previously_indexed, |path, body, hash| {
-                let graph = || {
-                    serde_json::to_string(&crate::index::GraphNote::from(body))
-                        .map_err(io::Error::other)
-                };
-                if let Some((previous, missing_graph)) = existing.remove(path)
-                    && previous.as_slice() == hash
-                    && !force
-                {
-                    if missing_graph {
-                        self.client
+            let hashes = super::journal::scan(
+                vaults,
+                root,
+                previously_indexed,
+                force,
+                |path, body, hash| {
+                    let previous = existing.remove(path);
+                    if !force
+                        && previous
+                            .as_ref()
+                            .is_some_and(|(h, missing)| !missing && h.as_slice() == hash)
+                    {
+                        return Ok(());
+                    }
+                    let body = body.load()?;
+                    let body = body.as_str();
+                    let hash = hash.as_slice();
+                    let graph = || {
+                        serde_json::to_string(&crate::index::GraphNote::from(body))
+                            .map_err(io::Error::other)
+                    };
+                    if let Some((previous, missing_graph)) = previous
+                        && previous.as_slice() == hash
+                        && !force
+                    {
+                        if missing_graph {
+                            self.client
                             .execute(
                                 &schema_sql(
                                     &self.schema,
@@ -203,12 +222,12 @@ impl Store {
                                 &[&vault, &path, &graph()?],
                             )
                             .map_err(db)?;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                let parts = passages(body);
-                let mut tx = self.client.transaction().map_err(db)?;
-                tx.execute(
+                    let parts = passages(body);
+                    let mut tx = self.client.transaction().map_err(db)?;
+                    tx.execute(
                     &schema_sql(
                         &self.schema,
                         "INSERT INTO {schema}.notes(vault,path,body,hash,graph,lexemes)
@@ -220,48 +239,49 @@ impl Store {
                     &[&vault, &path, &body, &hash, &self.language, &graph()?],
                 )
                 .map_err(db)?;
-                tx.execute(
-                    &schema_sql(
-                        &self.schema,
-                        "DELETE FROM {schema}.passages WHERE vault=$1 AND path=$2",
-                    ),
-                    &[&vault, &path],
-                )
-                .map_err(db)?;
-                let statement = tx.prepare(&schema_sql(&self.schema, "INSERT INTO {schema}.passages(vault,path,position,body,embedding,lexemes)
+                    tx.execute(
+                        &schema_sql(
+                            &self.schema,
+                            "DELETE FROM {schema}.passages WHERE vault=$1 AND path=$2",
+                        ),
+                        &[&vault, &path],
+                    )
+                    .map_err(db)?;
+                    let statement = tx.prepare(&schema_sql(&self.schema, "INSERT INTO {schema}.passages(vault,path,position,body,embedding,lexemes)
                     VALUES ($1,$2,$3,$4,$5::text::vector,setweight(to_tsvector($6::text::regconfig,$4),'A')
                         || setweight(to_tsvector('simple',$4),'B'))")).map_err(db)?;
-                for (start, batch) in parts.chunks(super::PASSAGE_BATCH).enumerate() {
-                    let vectors = encoder.encode(batch)?;
-                    if vectors
-                        .iter()
-                        .any(|vector| vector.len() != dimension as usize)
-                    {
-                        return Err(io::Error::other(
-                            "Ollama changed vector dimension during indexing",
-                        ));
+                    for (start, batch) in parts.chunks(super::PASSAGE_BATCH).enumerate() {
+                        let vectors = encoder.encode(batch)?;
+                        if vectors
+                            .iter()
+                            .any(|vector| vector.len() != dimension as usize)
+                        {
+                            return Err(io::Error::other(
+                                "Ollama changed vector dimension during indexing",
+                            ));
+                        }
+                        for (offset, (part, vector)) in batch.iter().zip(&vectors).enumerate() {
+                            let position = start * super::PASSAGE_BATCH + offset;
+                            let position = i32::try_from(position).map_err(io::Error::other)?;
+                            tx.execute(
+                                &statement,
+                                &[
+                                    &vault,
+                                    &path,
+                                    &position,
+                                    part,
+                                    &vector_literal(vector),
+                                    &self.language,
+                                ],
+                            )
+                            .map_err(db)?;
+                        }
                     }
-                    for (offset, (part, vector)) in batch.iter().zip(&vectors).enumerate() {
-                        let position = start * super::PASSAGE_BATCH + offset;
-                        let position = i32::try_from(position).map_err(io::Error::other)?;
-                        tx.execute(
-                            &statement,
-                            &[
-                                &vault,
-                                &path,
-                                &position,
-                                part,
-                                &vector_literal(vector),
-                                &self.language,
-                            ],
-                        )
-                        .map_err(db)?;
-                    }
-                }
-                tx.commit().map_err(db)?;
-                *changed += 1;
-                Ok(())
-            })?;
+                    tx.commit().map_err(db)?;
+                    *changed += 1;
+                    Ok(())
+                },
+            )?;
             if !existing.is_empty() {
                 let removed: Vec<_> = existing.into_keys().collect();
                 self.client
@@ -274,17 +294,24 @@ impl Store {
                     )
                     .map_err(db)?;
             }
-            Ok(())
+            journal.save(root, hashes)
         }))
     }
 
     pub fn drop_schema(&mut self) -> io::Result<()> {
-        self.client
-            .batch_execute(&schema_sql(
-                &self.schema,
-                "DROP SCHEMA IF EXISTS {schema} CASCADE",
-            ))
-            .map_err(db)
+        if !self.exists()? {
+            return Ok(());
+        }
+        // RESTRICT protects external dependents. A nonempty schema also
+        // aborts the transaction, rolling back the individual table drops.
+        let mut tx = self.client.transaction().map_err(db)?;
+        tx.batch_execute(&schema_sql(
+            &self.schema,
+            "DROP TABLE {schema}.passages, {schema}.notes, {schema}.profile RESTRICT;
+             DROP SCHEMA {schema} RESTRICT",
+        ))
+        .map_err(db)?;
+        tx.commit().map_err(db)
     }
 
     pub fn exists(&mut self) -> io::Result<bool> {
@@ -295,6 +322,20 @@ impl Store {
             )
             .map(|row| row.get(0))
             .map_err(db)
+    }
+
+    pub fn verify_saved(&mut self, settings: &ollama::Settings) -> io::Result<()> {
+        let row = self
+            .client
+            .query_one(
+                &schema_sql(
+                    &self.schema,
+                    "SELECT model, dimension,to_jsonb(p)->>'signature' FROM {schema}.profile p",
+                ),
+                &[],
+            )
+            .map_err(db)?;
+        check_profile(&row, settings, row.get(1))
     }
 
     pub fn note_count(&mut self) -> io::Result<usize> {
@@ -393,7 +434,7 @@ impl Store {
         let profile = match self.client.query_opt(
             &schema_sql(
                 &self.schema,
-                "SELECT model, dimension FROM {schema}.profile",
+                "SELECT model, dimension,to_jsonb(p)->>'signature' FROM {schema}.profile p",
             ),
             &[],
         ) {
@@ -416,7 +457,7 @@ impl Store {
         } else {
             let embedding = ollama::Ollama::new(settings).embed(&[search.query], true)?;
             let dimension = i32::try_from(embedding[0].len()).map_err(io::Error::other)?;
-            check_profile(&profile, &settings.model, dimension)?;
+            check_profile(&profile, settings, dimension)?;
             self.client.query(&schema_sql(&self.schema, "
                 WITH terms AS (SELECT plainto_tsquery(language,$1) || plainto_tsquery('simple',$1) AS q FROM {schema}.profile),
                 scored AS (
@@ -465,7 +506,20 @@ fn vector_literal(vector: &[f32]) -> String {
     format!("[{values}]")
 }
 
-fn check_profile(profile: &postgres::Row, model: &str, dimension: i32) -> io::Result<()> {
+fn check_profile(
+    profile: &postgres::Row,
+    settings: &ollama::Settings,
+    dimension: i32,
+) -> io::Result<()> {
+    let model = settings.model.as_str();
+    if ollama::uses_ollama(model)
+        && profile.get::<_, Option<String>>(2).as_deref()
+            != Some(&settings.profile(dimension as usize))
+    {
+        return Err(io::Error::other(
+            "PostgreSQL embedding origin changed. Run Safe Rebuild.",
+        ));
+    }
     if profile.get::<_, String>(0) != model || profile.get::<_, i32>(1) != dimension {
         return Err(io::Error::other(
             "PostgreSQL index embedding model or dimension differs from the configured model",
@@ -486,4 +540,41 @@ fn db(error: postgres::Error) -> io::Error {
         return io::Error::other(error.message().to_owned());
     }
     io::Error::other(error)
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database"]
+fn cleanup_preserves_unrelated_objects_and_external_dependencies() {
+    let dsn = std::env::var("MEMOK_TEST_POSTGRES_URL").unwrap();
+    let schema = format!("memok_{}", uuid::Uuid::new_v4().simple());
+    let mut store = Store {
+        client: Client::connect(&dsn, postgres::NoTls).unwrap(),
+        language: "simple".into(),
+        schema: schema.clone(),
+    };
+    store
+        .client
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema};
+        CREATE TABLE {schema}.profile(model text);
+        CREATE TABLE {schema}.notes(body text);
+        CREATE TABLE {schema}.passages(body text);
+        CREATE TABLE {schema}.extra(id int)"
+        ))
+        .unwrap();
+    assert!(store.drop_schema().is_err());
+    assert_eq!(store.note_count().unwrap(), 0);
+    store
+        .client
+        .batch_execute(&format!(
+            "DROP TABLE {schema}.extra; CREATE TEMP VIEW dependent AS SELECT * FROM {schema}.notes"
+        ))
+        .unwrap();
+    assert!(store.drop_schema().is_err());
+    store
+        .client
+        .batch_execute("SELECT * FROM dependent; DROP VIEW dependent")
+        .unwrap();
+    store.drop_schema().unwrap();
+    assert!(!store.exists().unwrap());
 }

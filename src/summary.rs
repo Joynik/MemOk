@@ -24,9 +24,7 @@ impl Level {
         let mut lines = text.lines().peekable();
         if lines.peek() == Some(&"---") {
             lines.next();
-            lines
-                .by_ref()
-                .find(|s| matches!(s.trim_end(), "---" | "..."));
+            lines.by_ref().find(|s| crate::knowledge::yaml_end(s));
         }
         let mut title = None;
         let mut first = None;

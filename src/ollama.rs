@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{io, thread, time::Duration};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Settings {
     pub url: String,
     pub model: String,
@@ -15,6 +15,25 @@ pub struct Settings {
     pub workers: usize,
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
+}
+
+impl Settings {
+    pub fn profile(&self, dim: usize) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"passage-v1");
+        let endpoint = if uses_ollama(&self.model) {
+            self.url.trim_end_matches('/')
+        } else {
+            ""
+        };
+        for s in [self.model.as_str(), endpoint] {
+            digest.update(s.len().to_le_bytes());
+            digest.update(s.as_bytes());
+        }
+        digest.update(dim.to_le_bytes());
+        crate::hex_digest(&digest.finalize())
+    }
 }
 
 fn default_batch_size() -> usize {

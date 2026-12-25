@@ -19,14 +19,18 @@ use crate::{text::passages, vault::Vaults};
 use graph::{GraphNote, GraphNotes};
 pub use graph::{connections, context, doctor, resolve_link};
 pub use qdrant::Qdrant;
+pub(crate) use search::diagnose;
 pub use search::{Hit, Search, search, tracked_search};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
 };
 pub(crate) use sync::{
-    SyncReport, lock, sync, sync_interactive, sync_locked, sync_notes, sync_vaults,
+    SyncReport, lock, run_store, sync, sync_interactive, sync_locked, sync_vaults, worker_lock,
 };
+
+#[cfg(test)]
+use sync::sync_notes;
 
 const PASSAGE_BATCH: usize = 64;
 
@@ -37,39 +41,62 @@ pub struct IndexedNote {
     pub indexed_at: String,
 }
 
+pub(crate) fn active_roots(v: &Vaults) -> Vec<String> {
+    search::selected_roots(v, "")
+}
+
 pub fn current_paths(vaults: &Vaults) -> io::Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut paths = BTreeMap::new();
-    for root in vaults.roots() {
-        let canonical = root.canonicalize()?.to_string_lossy().into_owned();
-        if let std::collections::btree_map::Entry::Vacant(entry) = paths.entry(canonical) {
-            entry.insert(vaults.index_paths(root)?);
-        }
+    let mut files = BTreeMap::new();
+    for (root, paths) in scan_paths(vaults) {
+        files.insert(root, paths?);
     }
-    Ok(paths)
+    Ok(files)
+}
+
+pub(crate) fn scan_paths(
+    vaults: &Vaults,
+) -> impl Iterator<Item = (String, io::Result<BTreeSet<String>>)> {
+    let mut seen = BTreeSet::new();
+    vaults
+        .roots()
+        .iter()
+        .filter_map(move |root| match root.canonicalize() {
+            Ok(path) => {
+                let key = path.to_string_lossy().into_owned();
+                seen.insert(path).then(|| (key, vaults.index_paths(root)))
+            }
+            Err(e) => Some((root.display().to_string(), Err(e))),
+        })
 }
 
 pub fn prune(path: &std::path::Path) -> io::Result<usize> {
     let _lock = lock(path)?;
     let (config, vaults) = load(path)?;
     let paths = current_paths(&vaults)?;
-    match config.index.backend.as_str() {
+    let count = match config.index.backend.as_str() {
         "sqlite" => sqlite::Store::connect(&config.index)?.prune(&paths),
         "qdrant" => Qdrant::connect(&config.index)?.prune(&paths),
         "postgres" => crate::index::postgres::Store::connect(&config.index)?.prune(&paths),
         _ => Err(io::Error::other("Unknown index backend")),
-    }
+    }?;
+    journal::prune(&vaults, &paths)?;
+    Ok(count)
 }
 
 pub fn inventory(config: &Config, vaults: &Vaults) -> io::Result<Vec<IndexedNote>> {
     let roots = vaults.canonical_roots();
-    let mut notes = match config.index.backend.as_str() {
+    let mut notes = all_notes(config)?;
+    notes.retain(|note| roots.contains(std::path::Path::new(&note.vault)));
+    Ok(notes)
+}
+
+pub(crate) fn all_notes(config: &Config) -> io::Result<Vec<IndexedNote>> {
+    match config.index.backend.as_str() {
         "sqlite" => sqlite::Store::connect(&config.index)?.inventory(),
         "qdrant" => Qdrant::connect(&config.index)?.inventory(),
         "postgres" => crate::index::postgres::Store::connect(&config.index)?.inventory(),
         _ => Err(io::Error::other("Unknown index backend")),
-    }?;
-    notes.retain(|note| roots.contains(std::path::Path::new(&note.vault)));
-    Ok(notes)
+    }
 }
 
 pub fn list(config: &Config, vaults: &Vaults) -> io::Result<String> {
@@ -142,7 +169,7 @@ mod tests {
             if path == "b.md" {
                 return Err(std::io::Error::other("test embedding error"));
             }
-            indexed.push(body.to_owned());
+            indexed.push(body);
             Ok(())
         })
         .unwrap_err();

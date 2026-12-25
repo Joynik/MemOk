@@ -97,12 +97,15 @@ impl Worker {
             .name("memok-index".into())
             .spawn(move || {
                 let path = worker_path;
+                let forwarded = path.with_file_name("reindex.request");
                 let mut retry = Duration::from_secs(2);
                 let mut rescan = RESCAN;
                 let mut wait = Duration::ZERO;
                 let mut automatic = false;
                 let mut previous = None;
                 let mut watcher = None;
+                let mut leader = None;
+                let mut enabled = false;
                 #[cfg(target_os = "macos")]
                 let mut notice = Some(None);
                 loop {
@@ -115,26 +118,45 @@ impl Worker {
                     };
                     wait = wait.saturating_sub(started.elapsed());
                     let text = fs::read_to_string(&path).ok();
-                    if text != previous {
+                    // Standby clients keep serving tools and take over after the owner exits.
+                    if text != previous || (enabled && leader.is_none()) {
                         previous = text;
                         watcher.take();
                         automatic = false;
+                        enabled = false;
                         if let Some((roots, Some(config))) = previous
                             .as_deref()
                             .and_then(|s| crate::config::parse(s).ok())
                             && config.auto_index
                             && !roots.roots().is_empty()
                         {
-                            automatic = true;
-                            (watcher, rescan) =
-                                Self::watch(&config, Arc::new(roots), events.clone());
-                            wait = Duration::ZERO;
+                            enabled = true;
+                            if leader.is_none() {
+                                leader = match index::worker_lock(&path) {
+                                    Ok(lock) => Some(lock),
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+                                    Err(e) => {
+                                        eprintln!("memok: cannot acquire watcher lock: {e}");
+                                        enabled = false;
+                                        None
+                                    }
+                                };
+                            }
+                            if leader.is_some() {
+                                automatic = true;
+                                (watcher, rescan) =
+                                    Self::watch(&config, Arc::new(roots), events.clone());
+                                wait = Duration::ZERO;
+                            }
+                        } else {
+                            leader = None;
                         }
                     }
                     if !automatic {
                         wait = RESCAN;
                     }
-                    if !signalled && !wait.is_zero() {
+                    let manual = automatic && forwarded.is_file();
+                    if !manual && !signalled && !wait.is_zero() {
                         continue;
                     }
                     if signalled && automatic {
@@ -153,9 +175,13 @@ impl Worker {
                     if !automatic && reservation.is_none() {
                         continue;
                     }
-                    let background = reservation.is_none();
+                    let background = !manual && reservation.is_none();
                     let lock = reservation.map_or_else(|| index::lock(&path), Ok);
                     let result = lock.and_then(|_lock| {
+                        if manual {
+                            fs::remove_file(&forwarded)?;
+                        }
+
                         index::sync_locked(&path, false, background, |settings| {
                             #[cfg(target_os = "macos")]
                             if background
@@ -217,6 +243,31 @@ impl Worker {
             }
             Err(error) => return Err(error),
         };
+        // Coalesce explicit requests at the elected owner. The index lock
+        // prevents a request from being lost while the owner claims it.
+        if index::worker_lock(&self.path).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+            && index::load(&self.path)?.0.auto_index
+        {
+            let marker = self.path.with_file_name("reindex.request");
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&marker)
+            {
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && marker.symlink_metadata()?.is_file() => {}
+                Err(e) => return Err(e),
+            }
+            drop(lock);
+            let _ = self.wake.try_send(());
+            return Ok(
+                "Re-indexing started in background. Use list_indexed_notes to check progress."
+                    .into(),
+            );
+        }
         let mut requested = self.requested.lock().expect("index request mutex");
         *requested = Some(lock);
         match self.wake.try_send(()) {
@@ -319,48 +370,6 @@ fn network_mount_from_table(root: &Path, mounts: &str) -> bool {
         })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn startup_notice_fires_once_after_timeout_and_can_be_cancelled() {
-        let (notified, events) = mpsc::channel();
-        let _cancel = delayed_notice(Duration::ZERO, move || notified.send(()).unwrap()).unwrap();
-        assert_eq!(events.recv_timeout(Duration::from_secs(2)), Ok(()));
-        assert_eq!(
-            events.recv_timeout(Duration::from_secs(2)),
-            Err(RecvTimeoutError::Disconnected)
-        );
-
-        let (notified, events) = mpsc::channel();
-        let cancel =
-            delayed_notice(Duration::from_secs(30), move || notified.send(()).unwrap()).unwrap();
-        drop(cancel);
-        assert_eq!(
-            events.recv_timeout(Duration::from_secs(2)),
-            Err(RecvTimeoutError::Disconnected)
-        );
-    }
-
-    #[test]
-    fn mount_detection_uses_the_most_specific_component_prefix() {
-        let mounts = "1 0 0:1 / / rw - apfs local rw\n2 1 0:2 / /mnt/Vault\\040Share rw - nfs4 remote rw\n3 2 0:3 / /mnt/Vault\\040Share/local rw - ext4 local rw";
-        assert!(network_mount_from_table(
-            Path::new("/mnt/Vault Share/notes"),
-            mounts
-        ));
-        assert!(!network_mount_from_table(
-            Path::new("/mnt/Vault Share/local/notes"),
-            mounts
-        ));
-        assert!(!network_mount_from_table(
-            Path::new("/mnt/Vault Shared/notes"),
-            mounts
-        ));
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct State {
     status: String,
@@ -450,5 +459,47 @@ impl State {
             let _ = write!(report, "\n- {vault}: {error}");
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_notice_fires_once_after_timeout_and_can_be_cancelled() {
+        let (notified, events) = mpsc::channel();
+        let _cancel = delayed_notice(Duration::ZERO, move || notified.send(()).unwrap()).unwrap();
+        assert_eq!(events.recv_timeout(Duration::from_secs(2)), Ok(()));
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+
+        let (notified, events) = mpsc::channel();
+        let cancel =
+            delayed_notice(Duration::from_secs(30), move || notified.send(()).unwrap()).unwrap();
+        drop(cancel);
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn mount_detection_uses_the_most_specific_component_prefix() {
+        let mounts = "1 0 0:1 / / rw - apfs local rw\n2 1 0:2 / /mnt/Vault\\040Share rw - nfs4 remote rw\n3 2 0:3 / /mnt/Vault\\040Share/local rw - ext4 local rw";
+        assert!(network_mount_from_table(
+            Path::new("/mnt/Vault Share/notes"),
+            mounts
+        ));
+        assert!(!network_mount_from_table(
+            Path::new("/mnt/Vault Share/local/notes"),
+            mounts
+        ));
+        assert!(!network_mount_from_table(
+            Path::new("/mnt/Vault Shared/notes"),
+            mounts
+        ));
     }
 }

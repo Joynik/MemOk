@@ -35,6 +35,7 @@ struct Payload {
     kind: String,
     text: Option<String>,
     graph: Option<GraphNote>,
+    origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -143,7 +144,8 @@ impl Qdrant {
         }
     }
 
-    fn ensure_collection(&self, model: &str, dimension: usize) -> io::Result<()> {
+    fn ensure_collection(&self, settings: &ollama::Settings, dimension: usize) -> io::Result<()> {
+        let model = &settings.model;
         let collection = match self.request("GET", "", Value::Null) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let created = self.request(
@@ -151,7 +153,7 @@ impl Qdrant {
                     "",
                     json!({"vectors":{"dense":{"size":dimension,"distance":"Cosine"}},
                         "sparse_vectors":{"bm25":{"modifier":"idf"}},
-                        "metadata":{"memok_model":model,"memok_search_profile":"bm25-russian-v1"}}),
+                        "metadata":{"memok_model":model,"memok_origin":settings.profile(dimension),"memok_search_profile":"bm25-russian-v1"}}),
                 );
                 match self.request("GET", "", Value::Null) {
                     Ok(collection) => collection,
@@ -161,9 +163,68 @@ impl Qdrant {
             result => result?,
         };
         let stored = Self::profile_dimension(&collection, model)?;
+        if collection["config"]["metadata"]["memok_origin"].is_string() {
+            self.checked_dimension(&collection, settings)?;
+        }
         if stored != dimension {
             return Err(io::Error::other(
                 "Qdrant embedding dimension changed; run memok migrate",
+            ));
+        }
+        Ok(())
+    }
+
+    fn checked_dimension(
+        &self,
+        collection: &Value,
+        settings: &ollama::Settings,
+    ) -> io::Result<usize> {
+        let dim = Self::profile_dimension(collection, &settings.model)?;
+        let expected = settings.profile(dim);
+        if let Some(stored) = collection["config"]["metadata"]["memok_origin"].as_str() {
+            if stored != expected {
+                return Err(io::Error::other(
+                    "Qdrant embedding origin changed. Run Safe Rebuild.",
+                ));
+            }
+        } else if ollama::uses_ollama(&settings.model) {
+            self.legacy_origin(settings, dim, false)?;
+        }
+        Ok(dim)
+    }
+
+    // Older servers can omit collection metadata. Only bind a profile
+    // after verifying every published note and incomplete generation.
+    fn legacy_origin(
+        &self,
+        settings: &ollama::Settings,
+        dim: usize,
+        verified: bool,
+    ) -> io::Result<()> {
+        let db = super::sqlite::open_private(
+            crate::config_path()?.with_file_name("qdrant-origins.sqlite3"),
+        )?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS origins(id TEXT PRIMARY KEY, signature TEXT)")
+            .map_err(io::Error::other)?;
+        let id = point_id(&(&self.collection, &settings.model))?;
+        let expected = settings.profile(dim);
+        if verified {
+            db.execute(
+                "INSERT OR REPLACE INTO origins VALUES(?,?)",
+                (&id, &expected),
+            )
+            .map_err(io::Error::other)?;
+        }
+        if db
+            .query_row("SELECT signature FROM origins WHERE id=?", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .as_deref()
+            != Some(&expected)
+        {
+            return Err(io::Error::other(
+                "Qdrant embedding origin unverified. Run Safe Rebuild.",
             ));
         }
         Ok(())
@@ -350,6 +411,11 @@ impl Qdrant {
         Ok(notes)
     }
 
+    pub fn verify_saved(&self, settings: &ollama::Settings) -> io::Result<()> {
+        self.checked_dimension(&self.request("GET", "", Value::Null)?, settings)
+            .map(|_| ())
+    }
+
     pub fn note_count(&self) -> io::Result<usize> {
         let mut count = 0;
         self.visit_points(true, |point| {
@@ -367,7 +433,7 @@ impl Qdrant {
         journal: &mut super::Journal,
     ) -> io::Result<SyncReport> {
         let mut encoder = super::encoder::Encoder::new(ollama, dimension, force);
-        self.ensure_collection(&ollama.model, dimension)?;
+        self.ensure_collection(ollama, dimension)?;
         // The first passage of each generation also tracks interrupted writes.
         struct Revision {
             hash: String,
@@ -376,15 +442,18 @@ impl Qdrant {
             stale: bool,
         }
         let mut old = BTreeMap::<_, BTreeMap<_, Revision>>::new();
+        let origin = ollama.profile(dimension);
+        let mut mismatch = false;
         self.scroll_each(
             json!({
                 "limit":256, "with_vector":false,
                 "filter":{"should":[{"key":"kind","match":{"value":"note"}},
                                     {"key":"passage","match":{"value":0}}]},
-                "with_payload":["path","vault","hash","model","indexed_at","kind"]
+                "with_payload":["path","vault","hash","model","indexed_at","kind","origin"]
             }),
             |point| {
                 let payload = point.payload;
+                mismatch |= payload.origin.as_deref() != Some(&origin);
                 let revision = old
                     .entry(payload.vault)
                     .or_default()
@@ -399,22 +468,33 @@ impl Qdrant {
                 revision.stale |= revision.hash != payload.hash || revision.model != payload.model;
             },
         )?;
+        if ollama::uses_ollama(&ollama.model) {
+            if mismatch {
+                return Err(io::Error::other(
+                    "Qdrant embedding origin changed or unknown. Run Safe Rebuild.",
+                ));
+            }
+            self.legacy_origin(ollama, dimension, true)?;
+        }
         Ok(sync_vaults(vaults, |root, vault, changed| {
             let mut existing_notes = old.remove(vault).unwrap_or_default();
             let previously_indexed = !existing_notes.is_empty();
-            journal.tracked_notes(
+            let hashes = super::journal::scan(
                 vaults,
                 root,
                 previously_indexed,
+                force,
                 |path, text, digest| {
                     let existing = existing_notes.remove(path);
-                    let hash=crate::hex_digest(digest);
+                    let hash = crate::hex_digest(&digest);
                     let stale = existing.as_ref().is_some_and(|revision| {
                         revision.stale || revision.hash != hash || revision.model != ollama.model
                     });
                     if !force && !stale && existing.is_some_and(|revision| revision.published) {
                         return Ok(());
                     }
+                    let text = text.load()?;
+                    let text = text.as_str();
                     let passages = passages(text);
                     let indexed_at = jiff::Timestamp::now().to_string();
                     let mut first_vector = None;
@@ -436,7 +516,7 @@ impl Qdrant {
                                 "id":point_id(&(&vault,&path,&hash,&ollama.model,passage))?,
                                 "vector":{"dense":vector,"bm25":bm25(text)},"payload":{
                                     "kind":"passage","vault":vault,"path":path,"passage":passage,
-                                    "hash":hash,"model":ollama.model,"indexed_at":indexed_at
+                                    "hash":hash,"model":ollama.model,"origin":origin,"indexed_at":indexed_at
                                 }
                             }));
                         }
@@ -450,7 +530,7 @@ impl Qdrant {
                         "id":note_id,"vector":{"dense":first_vector.ok_or_else(|| io::Error::other("Missing note vector"))?},
                         "payload":{"kind":"note","vault":vault,"path":path,"text":text,
                             "graph":GraphNote::from(text),
-                            "hash":hash,"model":ollama.model,"indexed_at":indexed_at}
+                            "hash":hash,"model":ollama.model,"origin":origin,"indexed_at":indexed_at}
                     }]}),
                 )?;
                     if stale {
@@ -480,7 +560,7 @@ impl Qdrant {
                     ]}}),
                 )?;
             }
-            Ok(())
+            journal.save(root, hashes)
         }))
     }
 
@@ -498,7 +578,7 @@ impl Qdrant {
         } = search;
         let dimension = match self.request("GET", "", Value::Null) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-            collection => Self::profile_dimension(&collection?, &settings.model)?,
+            collection => self.checked_dimension(&collection?, settings)?,
         };
         let filter = json!({"must":[{"key":"kind","match":{"value":"passage"}},
             {"key":"vault","match":{"any":roots}},{"key":"model","match":{"value":settings.model}}]});

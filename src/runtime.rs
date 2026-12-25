@@ -1,8 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -68,8 +67,43 @@ fn log_path(config: &Path, dashboard: bool) -> PathBuf {
     })
 }
 
+fn rotating_file(path: &Path) -> io::Result<File> {
+    let guard = private_file(&path.with_extension("log.lock"), true)?;
+    guard.lock()?;
+    let file = private_file(path, true)?;
+    if file.metadata()?.len() < 8 * 1024 * 1024 {
+        return Ok(file);
+    }
+    fs::rename(path, path.with_extension("log.1"))?;
+    private_file(path, true)
+}
+
+// Visit at most one extra block before the requested tail.
+fn tail(file: &mut File, lines: usize) -> io::Result<()> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut pos = end;
+    let mut remaining = lines;
+    let mut buf = [0; 8192];
+    while pos > 0 {
+        let n = pos.min(buf.len() as u64) as usize;
+        pos -= n as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..n])?;
+        for i in (0..n).rev() {
+            if buf[i] == b'\n' && pos + i as u64 + 1 < end {
+                remaining -= 1;
+                if remaining == 0 {
+                    file.seek(SeekFrom::Start(pos + i as u64 + 1))?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    file.rewind()
+}
+
 pub fn log(config: &Path, dashboard: bool, message: &str) {
-    if let Ok(mut file) = private_file(&log_path(config, dashboard), true) {
+    if let Ok(mut file) = rotating_file(&log_path(config, dashboard)) {
         let timestamp = jiff::Timestamp::now();
         let _ = file.write_all(format!("{timestamp} {message}\n").as_bytes());
     }
@@ -105,18 +139,11 @@ pub fn logs(config: &Path, args: &[String]) -> io::Result<()> {
         }
         Err(error) => return Err(error),
     };
+    let mut file = file;
+    tail(&mut file, lines)?;
     let mut reader = BufReader::new(file);
-    let mut recent = VecDeque::with_capacity(lines);
     let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line)? != 0 {
-        if recent.len() == lines {
-            recent.pop_front();
-        }
-        recent.push_back(std::mem::take(&mut line));
-    }
-    for line in recent {
-        print!("{}", String::from_utf8_lossy(&line));
-    }
+    io::copy(&mut reader, &mut io::stdout())?;
     io::stdout().flush()?;
     if !follow {
         return Ok(());
@@ -129,6 +156,8 @@ pub fn logs(config: &Path, args: &[String]) -> io::Result<()> {
                 && (current.ino(), current.dev()) != (old.ino(), old.dev())
             {
                 reader = BufReader::new(private_file(&path, false)?);
+            } else if old.len() < reader.stream_position()? {
+                reader.rewind()?
             }
         } else {
             print!("{}", String::from_utf8_lossy(&line));
@@ -311,7 +340,7 @@ pub fn dashboard_start(config: &Path, open: bool, restart: bool) -> io::Result<(
         port
     } else {
         let path = log_path(config, true);
-        let log = private_file(&path, true)?;
+        let log = rotating_file(&path)?;
         let mut child = Command::new(std::env::current_exe()?)
             .args(["dashboard", "serve"])
             .process_group(0)

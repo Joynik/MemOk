@@ -82,8 +82,8 @@ pub fn serve(path: &Path, port: Option<u16>) -> io::Result<()> {
 }
 
 fn receive(server: &Server, state: &Dashboard) {
-    while let Ok(request) = server.recv() {
-        let response = state.route(&request);
+    while let Ok(mut request) = server.recv() {
+        let response = state.route(&mut request);
         let _ = request.respond(response);
     }
 }
@@ -113,7 +113,7 @@ fn reply(status: u16, value: Value) -> Reply {
 }
 
 impl Dashboard {
-    fn route(&self, request: &Request) -> Reply {
+    fn route(&self, request: &mut Request) -> Reply {
         let header = |name| {
             request
                 .headers()
@@ -145,9 +145,97 @@ impl Dashboard {
                 if !bool::from(self.token.as_bytes().ct_eq(token.as_bytes())) {
                     return reply(401, json!({"ok":false,"message":"unauthorized"}));
                 }
+                if path == "/api/workspace" {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    if request
+                        .as_reader()
+                        .take(65537)
+                        .read_to_end(&mut bytes)
+                        .is_err()
+                        || bytes.len() > 65536
+                    {
+                        return reply(400, json!({"error":"Expected up to 64 KiB"}));
+                    }
+                    let result = serde_json::from_slice::<Value>(&bytes)
+                        .map_err(io::Error::other)
+                        .and_then(|args| self.workspace(&args));
+                    return match result {
+                        Ok(value) => reply(200, value),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            reply(409, json!({"error":e.to_string()}))
+                        }
+                        Err(e) => reply(400, json!({"error":e.to_string()})),
+                    };
+                }
                 self.post(path)
             }
             _ => reply(405, json!({"error":"Method not allowed"})),
+        }
+    }
+
+    fn workspace(&self, args: &Value) -> io::Result<Value> {
+        use crate::workspace;
+        let op = args["op"].as_str().unwrap_or_default();
+        let _guard = if matches!(op, "resolve" | "decide" | "restore") {
+            Some(workspace::lock(&self.path)?)
+        } else {
+            None
+        };
+        let (config, v) = index::load(&self.path)?;
+        let primary = || {
+            v.roots()
+                .first()
+                .ok_or_else(|| io::Error::other("Missing vault"))?
+                .canonicalize()
+                .map(|root| Vaults::identifier(&root))
+        };
+        if matches!(op, "decide" | "resolve" | "memory_history")
+            && (args["vault"] != primary()? || !args["revision"].is_string())
+        {
+            return Err(crate::memory::changed());
+        }
+        match op {
+            "memory_history" => {
+                let mut key = args.clone();
+                key["history"] = json!(true);
+                let mut data = crate::memory::read(&v, &key)?;
+                if data["revision"] != args["revision"] {
+                    return Err(crate::memory::changed());
+                }
+                Ok(data["history"].take())
+            }
+            "memory" => Ok(
+                json!({"vault":primary()?,"entries":crate::memory::list(&v)?,"proposals":workspace::proposals(&v)?}),
+            ),
+            "resolve" => workspace::resolve(&v, args),
+            "decide" => {
+                let mut data = args.clone();
+                if !matches!(data["action"].as_str(), Some("correct" | "reject" | "add")) {
+                    return Err(io::Error::other("Invalid decision"));
+                }
+                data["source"] = json!("Dashboard");
+                crate::memory::decide(&v, &data)
+            }
+            "diagnose" | "compare" => {
+                let search = index::Search::for_config(&config, &v, args)?;
+                let hits = index::tracked_search(&config, &search, &self.path)?;
+                let details =
+                    index::diagnose(&config, &v, &search, &hits, &self.path, op == "compare")?;
+                Ok(json!({"results":hits,"details":details}))
+            }
+            "storage" => crate::storage::inventory(&self.path),
+            "rollback" | "delete_index" | "clear_vectors" => {
+                let result = crate::storage::manage(&self.path, args)?;
+                self.inventory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                Ok(result)
+            }
+            "history" => workspace::history(&v, args),
+            "preview" | "restore" => workspace::revision(&v, args, op == "restore"),
+            _ => Err(io::Error::other("Unknown workspace operation")),
         }
     }
 
@@ -327,8 +415,8 @@ impl Dashboard {
             "db_ok":false,"db_label":if pg {"PostgreSQL"} else if config.index.backend=="sqlite" {"SQLite"} else {"Qdrant"},
             "vector_label":if pg {"pgvector"} else if config.index.backend=="sqlite" {"sqlite-vec"} else {"Embedding model"},
             "local_model":local,"text_only":config.text_only(),"embedding_model":config.ollama.model,"can_start_ollama":!local && !config.text_only() && local_ollama(&config.ollama.url),
-            "ollama_ok":false,"model_loaded":false,"indexed_count":0,"vault_file_count":0,
-            "unindexed_count":0,"recent_notes":[],"last_indexed":null,"db_size_human":"—",
+            "ollama_ok":false,"model_loaded":false,"indexed_count":null,"vault_file_count":null,
+            "unindexed_count":null,"recent_notes":[],"last_indexed":null,"db_size_human":"—",
             "pg_version":"—","pgvector_version":"—","reindex_busy":self.busy()
         });
         if !local
@@ -395,16 +483,30 @@ impl Dashboard {
             return data.clone();
         }
         let mut stats = json!({});
-        let paths = index::current_paths(vaults);
-        if let Ok(paths) = &paths {
-            stats["vault_file_count"] =
-                json!(paths.values().map(|paths| paths.len()).sum::<usize>());
+        let mut errors = BTreeMap::new();
+        let mut paths = BTreeMap::new();
+        for (root, result) in index::scan_paths(vaults) {
+            match result {
+                Ok(files) => {
+                    paths.insert(root, files);
+                }
+                Err(error) => {
+                    errors.insert(root, error.to_string());
+                }
+            }
+        }
+        let count = paths.values().map(|paths| paths.len()).sum::<usize>();
+        if errors.is_empty() {
+            stats["vault_file_count"] = json!(count);
+        } else {
+            stats["vault_errors"] = json!(errors);
+            stats["available_files"] = json!(count);
         }
         match index::inventory(config, vaults) {
             Ok(mut notes) => {
                 stats["db_ok"] = json!(true);
                 stats["indexed_count"] = json!(notes.len());
-                if let Ok(paths) = paths {
+                if errors.is_empty() {
                     let indexed = notes
                         .iter()
                         .filter(|note| {
@@ -414,13 +516,7 @@ impl Dashboard {
                         })
                         .count();
                     stats["matched_note_count"] = json!(indexed);
-                    stats["unindexed_count"] = json!(
-                        paths
-                            .values()
-                            .map(|paths| paths.len())
-                            .sum::<usize>()
-                            .saturating_sub(indexed)
-                    );
+                    stats["unindexed_count"] = json!(count.saturating_sub(indexed));
                     stats["orphaned_embeddings"] = json!(notes.len() - indexed);
                 }
                 retain_recent(&mut notes);
@@ -429,7 +525,9 @@ impl Dashboard {
             }
             Err(error) => stats["db_error"] = json!(error.to_string()),
         }
-        *snapshot = Some((current, Instant::now(), stats.clone()));
+        *snapshot = errors
+            .is_empty()
+            .then(|| (current, Instant::now(), stats.clone()));
         stats
     }
 }

@@ -16,6 +16,9 @@
     <a href="#overview" class="nav-link active">Overview</a>
     <a href="#search" class="nav-link">Search</a>
     <a href="#activity" class="nav-link">Activity</a>
+    <a href="#memory" class="nav-link">Memory</a>
+    <a href="#history" class="nav-link">History</a>
+    <a href="#storage" class="nav-link">Storage</a>
   </nav>
   <div class="topbar-actions">
     <div class="language-control"><span class="sr-only" id="language-label">Language</span><select id="language-select" aria-label="Language">
@@ -28,6 +31,16 @@
   </div>
 </header>
 <main class="content">
+<section id="review" hidden>
+  <div class="page-heading">
+    <div><div class="breadcrumb">Workspace</div><h1 id="review-title"></h1></div>
+    <button class="btn btn-secondary" id="review-refresh">Refresh</button>
+  </div>
+  <div class="review-tools" id="review-tools"></div>
+  <p id="review-message" role="status"></p>
+  <div id="review-list"></div>
+</section>
+<section id="monitor">
 <div class="page-heading" id="overview">
   <div>
     <div class="breadcrumb">Workspace <span>/</span> Overview</div>
@@ -39,8 +52,8 @@
 <div class="service-heading"><span>Services</span><span class="service-note">Local runtime status</span></div>
 <div class="status-row" id="statuses">
   <div class="status"><span class="dot grey" id="dot-db"></span><span id="lbl-db">PostgreSQL</span><span class="error-msg" id="err-db"></span></div>
-  <div class="status"><span class="dot grey" id="dot-ollama"></span><span id="lbl-ollama">Ollama</span><button class="btn hidden" id="btn-ollama">Start</button></div>
-  <div class="status"><span class="dot grey" id="dot-model"></span><span id="lbl-model">Embedding Model</span></div>
+  <div class="status" id="service-ollama" hidden><span class="dot grey" id="dot-ollama"></span><span id="lbl-ollama">Ollama</span><button class="btn hidden" id="btn-ollama">Start</button></div>
+  <div class="status" id="service-model" hidden><span class="dot grey" id="dot-model"></span><span id="lbl-model">Embedding Model</span></div>
 </div>
 <div class="offline-banner hidden" id="offline-banner" role="status">
   Dashboard disconnected. Run <code>memok dashboard</code> to start it again.
@@ -49,20 +62,26 @@
 <div class="section-head">
   <div><div class="section-kicker">INDEX</div><h2>Index health</h2></div>
   <div class="actions-row">
-    <span id="prune-status" role="status"></span>
-    <button class="btn btn-secondary" id="btn-prune">Prune index</button>
-    <button class="btn btn-secondary" id="btn-reindex">Re-index</button>
-    <button class="btn" id="btn-rebuild">Safe Rebuild</button>
+    <button class="btn" id="btn-reindex">Re-index</button>
+    <details class="maintenance">
+      <summary class="btn btn-secondary">Maintenance</summary>
+      <div class="actions-row">
+        <button class="btn btn-secondary" id="btn-rebuild">Safe Rebuild</button>
+        <button class="btn btn-secondary danger" id="btn-prune">Prune index</button>
+      </div>
+    </details>
   </div>
 </div>
 
+<div id="prune-status" role="status"></div>
+<div id="vault-errors" role="status"></div>
 <div class="indexing-banner hidden" id="indexing-banner">
   <div class="spinner"></div>
   <span>Indexing in progress — stats will update on completion</span>
 </div>
 <pre class="indexing-banner hidden" id="index-failures" role="status"></pre>
 
-<div class="grid">
+<div class="grid" id="index-grid">
   <div class="card card-feature">
     <div class="card-label">Indexed Notes</div>
     <div class="card-value" id="v-indexed">—</div>
@@ -76,10 +95,10 @@
   <div class="card">
     <div class="card-label">Unindexed</div>
     <div class="card-value" id="v-gap">—</div>
-    <div class="card-detail">files not yet embedded</div>
+    <div class="card-detail">files not yet indexed</div>
   </div>
   <div class="card">
-    <div class="card-label">Orphaned Embeddings</div>
+    <div class="card-label">Orphaned notes</div>
     <div class="card-value" id="v-orphaned">—</div>
     <div class="card-detail">in DB but not on disk</div>
   </div>
@@ -148,6 +167,10 @@
     </label>
     <button class="btn" id="btn-search">Search ↗</button>
   </div>
+  <div class="review-tools">
+    <button class="btn btn-secondary" id="diagnose">Explain results</button>
+    <button class="btn btn-secondary" id="compare">Compare local models</button>
+  </div>
   <div id="search-summary" class="card-detail" role="status"></div>
   <div id="search-results" class="search-results" aria-live="polite"></div>
 </div>
@@ -157,6 +180,7 @@
 </div>
 </div>
 
+</section>
 <p class="footer" id="footer">Fetching...</p>
 </main>
 </div>

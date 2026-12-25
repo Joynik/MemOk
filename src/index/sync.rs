@@ -6,11 +6,17 @@ use std::{
 };
 
 pub fn lock(path: &std::path::Path) -> io::Result<std::fs::File> {
+    named_lock(path, "index.lock")
+}
+pub(crate) fn worker_lock(path: &std::path::Path) -> io::Result<std::fs::File> {
+    named_lock(path, "watcher.lock")
+}
+fn named_lock(path: &std::path::Path, name: &str) -> io::Result<std::fs::File> {
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path.with_file_name("index.lock"))?;
+        .open(path.with_file_name(name))?;
     lock.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -46,18 +52,28 @@ impl SyncReport {
     }
 }
 
+#[cfg(test)]
 pub fn sync_notes(
     vaults: &Vaults,
     root: &std::path::Path,
     previously_indexed: bool,
-    mut sync: impl FnMut(&str, String) -> io::Result<()>,
+    sync: impl FnMut(&str, String) -> io::Result<()>,
+) -> io::Result<()> {
+    scan_rows(root, previously_indexed, || vaults.index_notes(root), sync)
+}
+
+pub(super) fn scan_rows<T, I: Iterator<Item = io::Result<(String, T)>>>(
+    root: &std::path::Path,
+    previously_indexed: bool,
+    rows: impl FnOnce() -> io::Result<I>,
+    mut sync: impl FnMut(&str, T) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let identity = || std::fs::metadata(root).map(|metadata| (metadata.dev(), metadata.ino()));
     let before = identity()?;
     let mut failures = Vec::new();
     let mut saw_note = false;
-    for note in vaults.index_notes(root)? {
+    for note in rows()? {
         match note {
             Ok((path, body)) => {
                 saw_note = true;
@@ -144,37 +160,16 @@ pub(crate) fn sync_locked(
     } else {
         probe(&config.ollama)
     })
-    .and_then(|dimension| match config.index.backend.as_str() {
-        "sqlite" => super::sqlite::Store::connect(&config.index).and_then(|mut store| {
-            store.sync(
-                &vaults,
-                &config.ollama,
-                force,
-                dimension,
-                &mut super::Journal::Live,
-            )
-        }),
-        "qdrant" => Qdrant::connect(&config.index).and_then(|store| {
-            store.sync(
-                &vaults,
-                &config.ollama,
-                force,
-                dimension,
-                &mut super::Journal::Live,
-            )
-        }),
-        "postgres" => {
-            crate::index::postgres::Store::connect(&config.index).and_then(|mut store| {
-                store.sync(
-                    &vaults,
-                    &config.ollama,
-                    force,
-                    dimension,
-                    &mut super::Journal::Live,
-                )
-            })
-        }
-        _ => Err(io::Error::other("Unknown index backend")),
+    .and_then(|dimension| {
+        run_store(
+            &config,
+            &vaults,
+            force,
+            dimension,
+            &mut super::Journal::Live,
+            false,
+        )
+        .map(|(report, _)| report)
     });
     let state = match &result {
         Ok(report) => {
@@ -198,6 +193,38 @@ pub(crate) fn sync_locked(
         eprintln!("memok: could not save index state: {error}");
     }
     result.and_then(SyncReport::complete)
+}
+
+pub(crate) fn run_store(
+    config: &super::Config,
+    vaults: &Vaults,
+    force: bool,
+    dimension: usize,
+    journal: &mut super::Journal,
+    verify: bool,
+) -> io::Result<(SyncReport, usize)> {
+    macro_rules! run {
+        ($store:expr) => {{
+            let report = $store.sync(vaults, &config.ollama, force, dimension, journal)?;
+            let count = if verify { $store.note_count()? } else { 0 };
+            Ok((report, count))
+        }};
+    }
+    match config.index.backend.as_str() {
+        "sqlite" => {
+            let mut store = super::sqlite::Store::connect(&config.index)?;
+            run!(store)
+        }
+        "postgres" => {
+            let mut store = super::postgres::Store::connect(&config.index)?;
+            run!(store)
+        }
+        "qdrant" => {
+            let store = Qdrant::connect(&config.index)?;
+            run!(store)
+        }
+        _ => Err(io::Error::other("Unknown index backend")),
+    }
 }
 
 // Only the foreground CLI scan reports progress. Workers keep their own thread state.

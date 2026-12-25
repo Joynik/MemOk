@@ -18,9 +18,11 @@ mod runtime;
 mod search_metrics;
 mod setup;
 mod skill;
+mod storage;
 mod summary;
 mod text;
 mod vault;
+mod workspace;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
@@ -32,6 +34,7 @@ const HELP: &str = "\
 MemOk
 
   memok init [--vault PATH] [--backend qdrant|postgres|sqlite] [--embedding-model MODEL] [--check] [--dry-run]
+  memok init [--archive DIRECTORY] [--include-archive] [--clear-exclusions]
   memok connect CLIENT|all [--allow-write] [--full] [--dry-run]
   memok disconnect [CLIENT|all] [--dry-run]
   Clients: codex, claude-code, claude-desktop, opencode, pi, antigravity
@@ -57,6 +60,7 @@ MemOk
 const DEFAULT_CONFIG: &str = r#"vaults = []
 excluded_directories = ["Archive"]
 auto_index = true
+memory_auto_accept = false
 watch_mode = "auto"
 poll_interval_seconds = 10
 

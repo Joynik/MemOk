@@ -51,11 +51,11 @@ fn open_file(file: &std::path::Path, flags: OpenFlags) -> io::Result<Connection>
         .map_err(io::Error::other)
 }
 
-pub(super) fn open_reader(file: &std::path::Path) -> io::Result<Connection> {
+pub(crate) fn open_reader(file: &std::path::Path) -> io::Result<Connection> {
     open_file(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
-pub(super) fn open_private(file: PathBuf) -> io::Result<Connection> {
+pub(crate) fn open_private(file: PathBuf) -> io::Result<Connection> {
     match create_private(&file) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -108,6 +108,8 @@ pub fn check() -> io::Result<String> {
         .map_err(io::Error::other)
 }
 pub struct Store(Connection);
+#[path = "sqlite_links.rs"]
+mod links;
 
 struct PendingNote {
     path: String,
@@ -126,6 +128,7 @@ impl Store {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(io::Error::other)?;
         if version == 1 {
+            links::ensure(&db)?;
             return Ok(Self(db));
         }
         if version != 0 {
@@ -133,19 +136,30 @@ impl Store {
         }
         db.execute_batch(include_str!("sqlite.sql"))
             .map_err(io::Error::other)?;
+        links::ensure(&db)?;
         Ok(Self(db))
     }
 
-    fn verify(&self, model: &str, dim: usize) -> io::Result<()> {
+    fn verify(&self, settings: &ollama::Settings, dim: usize) -> io::Result<()> {
         let valid: bool = self
             .0
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM profile WHERE model=? AND dim=?)",
-                params![model, dim as i64],
+                params![settings.model, dim as i64],
                 |r| r.get(0),
             )
             .map_err(io::Error::other)?;
-        if !valid {
+        if !valid
+            || (ollama::uses_ollama(&settings.model)
+                && self
+                    .0
+                    .query_row("SELECT signature FROM vector_origin WHERE id=1", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .ok()
+                    .as_deref()
+                    != Some(&settings.profile(dim)))
+        {
             return Err(io::Error::other(
                 "SQLite embedding profile mismatch. Run memok migrate.",
             ));
@@ -167,7 +181,9 @@ impl Store {
                 params![settings.model, dim as i64],
             )
             .map_err(io::Error::other)?;
-        self.verify(&settings.model, dim)?;
+        self.0.execute_batch("CREATE TABLE IF NOT EXISTS vector_origin(id INTEGER PRIMARY KEY,signature TEXT NOT NULL)").map_err(io::Error::other)?;
+        self.0.execute("INSERT OR IGNORE INTO vector_origin SELECT 1,? WHERE NOT EXISTS (SELECT 1 FROM notes)",[settings.profile(dim)]).map_err(io::Error::other)?;
+        self.verify(settings, dim)?;
         let mut encoder = super::encoder::Encoder::new(settings, dim, force);
         Ok(sync_vaults(vaults, |root, vault, changed| {
             let mut existing = self
@@ -180,8 +196,10 @@ impl Store {
                     .collect::<rusqlite::Result<BTreeMap<_, _>>>()
                 })
                 .map_err(io::Error::other)?;
-            // Combine short local notes, but keep Ollama requests isolated per note.
-            let limit = if ollama::uses_ollama(&settings.model) {
+            // Migrations isolate remote requests. Live updates batch short notes.
+            let limit = if ollama::uses_ollama(&settings.model)
+                && matches!(journal, super::Journal::Pending(_))
+            {
                 1
             } else {
                 super::PASSAGE_BATCH
@@ -208,7 +226,7 @@ impl Store {
                         == Some(rusqlite::ErrorCode::ConstraintViolation);
                     if notes.len() == 1 {
                         failures.push(format!("{}: {error}", notes[0].path));
-                    } else if constraint {
+                    } else if constraint || ollama::uses_ollama(&settings.model) {
                         for note in notes.iter() {
                             if let Err(error) = write(std::slice::from_ref(note)) {
                                 failures.push(format!("{}: {error}", note.path));
@@ -224,11 +242,16 @@ impl Store {
                 }
                 notes.clear();
             };
-            let hashes =
-                super::journal::scan(vaults, root, !existing.is_empty(), |path, body, hash| {
+            let hashes = super::journal::scan(
+                vaults,
+                root,
+                !existing.is_empty(),
+                force,
+                |path, body, hash| {
                     if existing.remove(path).as_deref() == Some(hash.as_slice()) && !force {
                         return Ok(());
                     }
+                    let body = body.load()?;
                     const BYTE_LIMIT: usize = 64 * 1024;
                     if !pending.is_empty() && bytes + body.len() > BYTE_LIMIT {
                         flush(&mut pending);
@@ -245,7 +268,8 @@ impl Store {
                         flush(&mut pending);
                     }
                     Ok(())
-                });
+                },
+            );
             flush(&mut pending);
             // Do not let a failed tail batch hide earlier scan or write errors.
             if !failures.is_empty() {
@@ -297,6 +321,7 @@ impl Store {
                         |row| row.get(0),
                     )
                     .map_err(io::Error::other)?;
+                links::insert(&tx, id, vault, &note.path, &data)?;
                 ids.push(id);
             }
             // Keep only one vector batch alive even for a multi-megabyte note.
@@ -492,7 +517,7 @@ impl Store {
                 return Ok(Vec::new());
             }
             let vectors = ollama::Ollama::new(settings).embed(&[search.query], true)?;
-            self.verify(&settings.model, vectors[0].len())?;
+            self.verify(settings, vectors[0].len())?;
             Some(blob(&vectors[0]))
         };
         // Aggregate by note before limiting so long notes do not crowd out other matches.

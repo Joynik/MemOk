@@ -8,6 +8,7 @@ fn settings(path: &Path) -> io::Result<(Vaults, Option<index::Config>)> {
 }
 
 pub fn serve(allow_write: bool, mut full: bool, path: &Path) -> io::Result<()> {
+    let mut actor = "MCP".to_string();
     let catalog = std::cell::OnceCell::new();
     let indexed_tools = || catalog.get_or_init(|| tools(allow_write, true));
     let control = crate::runtime::Control::mcp(path)?;
@@ -37,6 +38,9 @@ pub fn serve(allow_write: bool, mut full: bool, path: &Path) -> io::Result<()> {
         let params = &request["params"];
         let result = match method.unwrap_or_default() {
             "initialize" => {
+                if let Some(s) = params["clientInfo"]["name"].as_str() {
+                    actor = s.chars().filter(|c| !c.is_control()).take(100).collect();
+                }
                 if params["clientInfo"]["name"]
                     .as_str()
                     .is_some_and(|name| name.to_ascii_lowercase().contains("codex"))
@@ -97,6 +101,9 @@ pub fn serve(allow_write: bool, mut full: bool, path: &Path) -> io::Result<()> {
                             index::search(current, &vaults, args, path)
                         }
                         ("recall_memory", Some(_)) => crate::memory::access(&vaults, args, false),
+                        ("list_proposals", Some(_)) => {
+                            crate::workspace::proposals(&vaults).map(|v| v.to_string())
+                        }
                         ("doctor", Some(current)) => index::doctor(current, &vaults),
                         ("search_facts", Some(current)) => {
                             index::search_facts(current, &vaults, args)
@@ -112,24 +119,38 @@ pub fn serve(allow_write: bool, mut full: bool, path: &Path) -> io::Result<()> {
                         }
                         ("reindex_vault", Some(_)) => worker.reindex(&vaults),
                         _ if is_write(name) => {
-                            let guard = std::fs::File::options()
-                                .create(true)
-                                .append(true)
-                                .open(path.with_file_name("write.lock"))?;
-                            guard.lock()?;
+                            let _guard = crate::workspace::lock(path)?;
+                            if let Some(config) = config.as_ref() {
+                                if name == "propose_memory" {
+                                    return crate::workspace::propose(
+                                        &vaults,
+                                        args,
+                                        config.memory_auto_accept,
+                                    )
+                                    .map(|v| v.to_string());
+                                }
+                                if name == "resolve_proposal" {
+                                    return crate::workspace::resolve(&vaults, args)
+                                        .map(|v| v.to_string());
+                                }
+                            }
                             if name == "search_feedback" && config.is_some() {
                                 index::rate(&vaults, args, path)
                             } else if name == "remember" && config.is_some() {
                                 crate::memory::access(&vaults, args, true)
                             } else {
-                                vaults.call(name, args)
+                                crate::workspace::change(&vaults, name, args, &actor)
                             }
                         }
                         _ => vaults.call(name, args),
                     }
                 });
                 match result {
-                    Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+                    Ok(text) => {
+                        let mut response = json!({"content":[{"type":"text"}]});
+                        response["content"][0]["text"] = Value::String(text);
+                        response
+                    }
                     Err(error) => json!({
                         "isError": true, "content": [{"type": "text", "text": error.to_string()}]
                     }),
@@ -142,7 +163,11 @@ pub fn serve(allow_write: bool, mut full: bool, path: &Path) -> io::Result<()> {
         };
         send(
             &mut output,
-            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            &Response {
+                jsonrpc: "2.0",
+                id,
+                result,
+            },
         )?;
     }
     Ok(())
@@ -152,6 +177,8 @@ fn is_write(name: &str) -> bool {
     matches!(
         name,
         "search_feedback"
+            | "propose_memory"
+            | "resolve_proposal"
             | "remember"
             | "append_content"
             | "write_file"
@@ -164,7 +191,14 @@ fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn send(output: &mut impl Write, value: &Value) -> io::Result<()> {
+#[derive(serde::Serialize)]
+struct Response<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: Value,
+}
+
+fn send(output: &mut impl Write, value: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *output, value)?;
     writeln!(output)?;
     output.flush()
@@ -187,20 +221,28 @@ fn tools(allow_write: bool, indexed: bool) -> Vec<Value> {
                 "recall_memory",
                 "Read consolidated evidence and conflicting values for a scoped key. Request history for past corrections.",
             ),
+            (
+                "propose_memory",
+                "Queue an evidence-backed candidate for review. Automatic acceptance is opt-in.",
+            ),
         ] {
             let mut props = json!({"scope":{"type":"string","enum":["user","agent","project"]},"owner":{"type":"string"},"key":{"type":"string"}});
             let mut required = vec!["scope", "owner", "key"];
-            if name == "remember" {
+            if name != "recall_memory" {
                 required.extend(["value", "source"]);
                 props["value"] = json!({"type":"string"});
                 props["source"] = json!({"type":"string"});
-                props["action"] = json!({"type":"string","enum":["add","correct","reject"]});
+                if name == "remember" {
+                    props["action"] = json!({"type":"string","enum":["add","correct","reject"]});
+                }
             } else {
                 props["history"] = json!({"type":"boolean"});
             }
             tools.push(json!({"name":name,"description":desc,"inputSchema":{"type":"object","required":required,"properties":props}}))
         }
         tools.extend([
+            json!({"name":"list_proposals","description":"List pending candidates and current evidence.","inputSchema":{"type":"object","properties":{}}}),
+            json!({"name":"resolve_proposal","description":"After user approval, accept a candidate, correct all alternatives or reject it.","inputSchema":{"type":"object","required":["id","decision"],"properties":{"id":{"type":"integer"},"revision":{"type":"string","description":"Required for correct. Use the reviewed revision from list_proposals."},"decision":{"type":"string","enum":["accept","correct","reject"]}}}}),
             json!({"name":"search_feedback","description":"After explicit user feedback, promote, demote or reset a path for the same query.","inputSchema":{"type":"object","required":["query","filepath","rating"],"properties":{"query":{"type":"string"},"filepath":{"type":"string"},"rating":{"type":"string","enum":["up","down","clear"]}}}}),
             json!({"name":"search_vault","description":"Search indexed notes by meaning, keywords, or both","inputSchema":{
                 "type":"object","required":["query"],"properties":{

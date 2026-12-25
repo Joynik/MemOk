@@ -38,6 +38,10 @@ struct Heading<'a> {
     start: usize,
     body: usize,
 }
+pub(crate) fn yaml_end(line: &str) -> bool {
+    matches!(line.trim_end(), "---" | "...")
+}
+
 fn parse(text: &str, indexing: bool) -> (Knowledge, Vec<Heading<'_>>) {
     let mut data = Knowledge::default();
     let mut headings = Vec::new();
@@ -57,7 +61,7 @@ fn parse(text: &str, indexing: bool) -> (Knowledge, Vec<Heading<'_>>) {
             if indexing {
                 collect_links(raw, &mut data.targets);
             }
-            if raw == "---" || raw == "..." {
+            if yaml_end(raw) {
                 match serde_yaml_ng::from_str::<Option<BTreeMap<String, Value>>>(
                     &text[begin..start],
                 ) {
@@ -321,13 +325,19 @@ pub fn edit(text: &str, args: &Value) -> io::Result<String> {
         .as_str()
         .ok_or_else(|| io::Error::other("Expected content"))?;
     match (args["section"].as_str(), args["find"].as_str()) {
-        (None, Some(find))
-            if !find.is_empty()
-                && text
-                    .find(find)
-                    .is_some_and(|first| Some(first) == text.rfind(find)) =>
-        {
-            Ok(text.replacen(find, content, 1))
+        (None, Some(find)) if !find.is_empty() => {
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let normalize = |s: &str| s.replace("\r\n", "\n").replace('\n', newline);
+            let find = normalize(find);
+            if text
+                .find(&find)
+                .is_none_or(|start| Some(start) != text.rfind(&find))
+            {
+                return Err(io::Error::other(
+                    "Specify one unique section or literal find string",
+                ));
+            }
+            Ok(text.replacen(&find, &normalize(content), 1))
         }
         (Some(section), None) if !section.is_empty() => {
             let range = section_range(text, section)?;
@@ -348,7 +358,10 @@ pub fn edit(text: &str, args: &Value) -> io::Result<String> {
             } else {
                 "\n\n"
             };
-            if end < text.len() && text[..end].ends_with(blank) && !out.ends_with(blank) {
+            if end < text.len()
+                && !out.ends_with(blank)
+                && (text[..end].ends_with(blank) || !text[end..].trim_start().starts_with('#'))
+            {
                 out.push_str(newline)
             }
             out.push_str(&text[end..]);

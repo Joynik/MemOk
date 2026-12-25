@@ -1,11 +1,10 @@
 use super::{
     Config, Qdrant,
-    graph::{GraphNotes, expand_links, graph_notes},
+    graph::{GraphNotes, expand_links, neighborhood},
     passages,
 };
 use crate::{ollama, vault::Vaults};
 use serde_json::Value;
-#[cfg(test)]
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,6 +20,7 @@ pub struct Search<'a> {
     vault_filter: &'a str,
     expand: bool,
     explain: bool,
+    evidence: BTreeMap<(String, String), Value>,
     level: crate::summary::Level,
 }
 
@@ -126,6 +126,7 @@ impl<'a> Search<'a> {
             vault_filter,
             level: crate::summary::Level::parse(args)?,
             explain: args["explain"] == true,
+            evidence: BTreeMap::new(),
             expand: args["graph_expand"] == true,
         })
     }
@@ -187,11 +188,13 @@ impl<'a> Search<'a> {
                 );
             }
             if self.explain {
-                let preview = crate::text::fold(&hit.preview);
                 let terms = self
-                    .query
-                    .split_whitespace()
-                    .filter(|term| preview.contains(&crate::text::fold(term)))
+                    .evidence
+                    .get(&(hit.vault.clone(), hit.path.clone()))
+                    .and_then(|detail| detail["matched_terms"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
                     .take(12)
                     .collect::<Vec<_>>();
                 let evidence = if terms.is_empty() {
@@ -200,6 +203,20 @@ impl<'a> Search<'a> {
                     format!("preview contains {}", terms.join(", "))
                 };
                 heading.push_str(&format!(" [{}; {evidence}]", self.mode));
+                if let Some(detail) = self.evidence.get(&(hit.vault.clone(), hit.path.clone())) {
+                    heading.push_str(&format!(
+                        " [term coverage {:.0}%, vote {}, source line {}",
+                        detail["coverage"].as_f64().unwrap_or_default() * 100.,
+                        detail["vote"],
+                        detail["line"]
+                            .as_u64()
+                            .map_or_else(|| "unknown".into(), |n| n.to_string())
+                    ));
+                    if let Some(score) = detail["semantic"].as_f64() {
+                        heading.push_str(&format!(", passage cosine {score:.3}"))
+                    }
+                    heading.push(']');
+                }
             }
             parts.push(format!(
                 "{heading} _(similarity: {:.2})_\n\n{}\n",
@@ -273,12 +290,103 @@ pub fn search(
     } else {
         tracked_search(config, &search, path)?
     };
+    if search.explain {
+        let details = diagnose(config, vaults, &search, &hits, path, false)?;
+        for (hit, detail) in hits.iter().zip(details) {
+            search
+                .evidence
+                .insert((hit.vault.clone(), hit.path.clone()), detail);
+        }
+    }
     let notes = if search.expand && !hits.is_empty() {
-        graph_notes(config, vaults)?
+        let sources = hits
+            .iter()
+            .map(|h| (h.vault.clone(), h.path.clone()))
+            .collect::<Vec<_>>();
+        neighborhood(config, vaults, &search.roots, &sources, 1)?
     } else {
         BTreeMap::new()
     };
     crate::summary::bound(search.render(hits, notes, vaults.roots().len() > 1), args)
+}
+
+// Diagnostics describe the returned passage, independently of backend ranking.
+pub(crate) fn diagnose(
+    config: &Config,
+    vaults: &Vaults,
+    search: &Search<'_>,
+    hits: &[Hit],
+    path: &std::path::Path,
+    compare: bool,
+) -> io::Result<Vec<Value>> {
+    let votes = super::feedback::load(path, search.query).unwrap_or_default();
+    let terms = lexical_terms(search.query, search.mode == "hybrid");
+    let words = terms
+        .iter()
+        .flat_map(|term| term.split(|c: char| !c.is_alphanumeric()))
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>();
+    let mut rows: Vec<_> = hits
+        .iter()
+        .map(|hit| {
+            let lower = crate::text::fold(&hit.preview);
+            let mut matched = BTreeSet::new();
+            let mut first = None;
+            for (number, line) in lower.split('\n').enumerate() {
+                for word in line.split(|c: char| !c.is_alphanumeric()) {
+                    if words.contains(word) {
+                        matched.insert(word);
+                        first.get_or_insert(number);
+                    }
+                }
+            }
+            let start = vaults.read(&hit.path).ok().and_then(|text| {
+                let (prefix, _) = text.split_once(&hit.preview)?;
+                Some(1 + prefix.matches('\n').count())
+            });
+            let line = start.zip(first).map(|(n, offset)| n + offset);
+            json!({"path":hit.path,"line":line,"passage_start":start,"matched_terms":matched,
+            "coverage":matched.len() as f64 / words.len().max(1) as f64,
+            "vote":super::feedback::vote(&votes,hit),"similarity":hit.score})
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let mut models = Vec::new();
+    if compare {
+        models.extend(["local:e5-small", "local:minilm"])
+    } else if matches!(search.mode, "semantic" | "hybrid") && !config.text_only() {
+        models.push(&config.ollama.model)
+    }
+    for model in models {
+        let mut profile = config.ollama.clone();
+        profile.model = model.into();
+        let engine = ollama::Ollama::new(&profile);
+        let result = (|| -> io::Result<_> {
+            let q = engine.embed(&[search.query], true)?.remove(0);
+            let vectors = engine
+                .embed_passages(&hits.iter().map(|h| h.preview.as_str()).collect::<Vec<_>>())?;
+            Ok((q, vectors))
+        })();
+        match result {
+            Ok((q, vectors)) => {
+                for (row, vector) in rows.iter_mut().zip(vectors) {
+                    if q.len() == vector.len() {
+                        let sim = super::facts::cosine(&q, &vector);
+                        if compare {
+                            row["models"][model] = json!(sim)
+                        } else {
+                            row["semantic"] = json!(sim)
+                        }
+                    }
+                }
+            }
+            Err(e) if compare => return Err(e),
+            Err(e) => eprintln!("memok: passage diagnostics unavailable: {e}"),
+        }
+    }
+    Ok(rows)
 }
 
 pub fn tracked_search(

@@ -174,3 +174,162 @@ test('Enter searches and short excerpts stay intact while long ones expand', asy
   longCard.children[4].events.click[0]();
   assert.equal(longCard.children[3].textContent,'🚉'.repeat(200)+'…');
 });
+
+test('stats errors retain the last coverage and display the server message', async () => {
+  const { get, context } = await dashboard();
+  await new Promise(setImmediate);
+  context.fetch = async () => ({ ok: false, json: async () => ({ error: 'Invalid TOML' }) });
+  await get('live-refresh').events.change[0]();
+  assert.equal(get('index-failures').textContent, 'Invalid TOML');
+  assert.equal(get('d-indexed').textContent, '75% coverage');
+});
+
+test('preview uses the token and submits only the reviewed version after confirmation', async () => {
+  const { get, context } = await dashboard();
+  context.location.hash = '#history';
+  const calls = [];
+  context.fetch = async (url, options) => {
+    if (url !== '/api/workspace') return { ok: false, json: async () => ({error:'busy'}) };
+    assert.equal(options.headers.Authorization, 'Bearer test-token');
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    return { ok: true, json: async () => body.op === 'history'
+      ? [{id:1, path:'a.md', actor:'local', restorable:true}]
+      : { before:'one', after:'two', current:'three', revision:'reviewed' } };
+  };
+  await get('review-refresh').events.click[0]();
+  const card = get('review-list').children[0];
+  await card.children[2].events.click[0]();
+  const preview = card.children[3];
+  assert.match(preview.children[2].textContent, /three/);
+  const restore = preview.children[3].events.click[0];
+  context.confirm = () => false;
+  await restore();
+  assert.equal(calls.length, 2);
+  context.confirm = () => true;
+  await restore();
+  assert.deepEqual(calls[2], {id:1, revision:'reviewed', op:'restore'});
+});
+
+test('diagnostics preserve errors and comparison requires consent', async () => {
+  const { get, context } = await dashboard();
+  await new Promise(setImmediate);
+  let calls = 0;
+  context.fetch = async () => {
+    calls++;
+    return { ok: false, json: async () => ({ error: 'Index changed' }) };
+  };
+  get('search-query').value = 'cache';
+  context.confirm = () => false;
+  await get('compare').events.click[0]();
+  assert.equal(calls, 0);
+  await get('diagnose').events.click[0]();
+  assert.equal(get('search-results').children[0].textContent, 'Index changed');
+});
+
+async function reviewPage(name, respond) {
+  const app = await dashboard();
+  await new Promise(setImmediate);
+  app.context.location.hash = '#' + name;
+  const original = app.context.fetch;
+  app.context.fetch = async (url, options) => url !== '/api/workspace' ? original(url, options)
+    : { ok: true, json: async () => respond(JSON.parse(options.body)) };
+  app.refresh = app.get('review-refresh').events.click[0];
+  await app.refresh();
+  app.list = app.get('review-list');
+  app.tools = app.get('review-tools');
+  return app;
+}
+
+function descendants(root) {
+  return root.children.flatMap(child => typeof child === 'object' ? [child, ...descendants(child)] : []);
+}
+
+test('memory limits rendered rows, preserves filter and sends the reviewed state', async () => {
+  const entries = Array.from({ length: 1000 }, (_, i) => ({
+    scope:'project', owner:'demo', key:'entry_' + i,
+    state:{ current:{ SQL:['a.md'] }, filepath:'a.md', revision:'abc', event_count:10, history:[] }
+  }));
+  const calls = [];
+  const app = await reviewPage('memory', args => {
+    calls.push(args);
+    return { entries, proposals:[], vault:'demo' };
+  });
+  const cards = () => app.list.children.filter(c => c.id === 'article');
+  assert.ok(cards().length > 0 && cards().length <= 50);
+  const filter = () => descendants(app.tools).find(el => el.type === 'search');
+  filter().value = 'entry_999';
+  filter().events.input[0]();
+  assert.equal(cards().length, 1);
+  app.context.confirm = () => true;
+  await descendants(cards()[0]).find(el => el.textContent === 'Confirm').events.click[0]();
+  assert.equal(calls[1].vault, 'demo');
+  assert.equal(calls[1].revision, 'abc');
+  assert.equal(filter().value, 'entry_999');
+  assert.equal(cards().length, 1);
+});
+
+test('history can page back and refresh without losing its cursor', async () => {
+  const cursors = [];
+  const app = await reviewPage('history', args => {
+    cursors.push(args.before);
+    return {rows:[{id:args.before ? 1 : 2, path:'a.md'}],has_more:!args.before};
+  });
+  const button = name => descendants(app.tools).find(el => el.textContent === name);
+  assert.ok(button('Older'));
+  await button('Older').events.click[0]();
+  assert.ok(!button('Older'));
+  await app.refresh();
+  await button('Newer').events.click[0]();
+  assert.deepEqual(cursors,[undefined,2,2,undefined]);
+});
+
+test('text only mode hides entire service badges', async () => {
+  const { get } = await dashboard({textOnly:true});
+  await new Promise(setImmediate);
+  assert.equal(get('service-ollama').hidden, true);
+  assert.equal(get('service-model').hidden, true);
+});
+
+test('empty vector cache has no clear action', async () => {
+  const app = await reviewPage('storage', () => ({active:{},previous:[],vectors:12288,vector_count:0}));
+  assert.ok(!descendants(app.tools).some(el => el.textContent === 'Clear vector cache'));
+});
+
+test('live updates fetch the open section and leave the current preview intact', async () => {
+  let count = 0;
+  const app = await reviewPage('history', () => [{id:++count,path:'a.md'}]);
+  const first = app.list.children[0];
+  app.get('live-refresh').checked = true;
+  await app.get('live-refresh').events.change[0]();
+  assert.equal(count,2);
+  assert.equal(app.list.children[0],first);
+  assert.match(app.get('review-message').textContent,/refresh/i);
+});
+
+test('comparison shows rank changes on the same passages without inventing a matching line', async () => {
+  const {get,context} = await dashboard();
+  await new Promise(setImmediate);
+  const results = ['one.md','two.md'].map(path => ({path,similarity:0.5,content:'notes'}));
+  const details = results.map(({path},i) => ({path, coverage:0, line:null, passage_start:8, vote:0,
+    models:{'local:e5-small':0.9-i/2, 'local:minilm':0.5+i/3}}));
+  context.confirm = () => true;
+  context.fetch = async () => ({ok:true,json:async()=>({results,details})});
+  get('search-query').value='semantic';
+  await get('compare').events.click[0]();
+  const labels = descendants(get('search-results')).map(el=>el.textContent).join(' ');
+  assert.match(labels,/Passage starts at line 8/);
+  assert.match(labels,/↑1/);
+  assert.match(labels,/↓1/);
+});
+
+test('index deletion names the server and schema and distinguishes the notes', async () => {
+  const previous = [{name:'memok_archive', server:'localhost:5432/test',backend:'postgres',removable:true}];
+  const app = await reviewPage('storage', () => ({active:{},previous}));
+  let message;
+  app.context.confirm = prompt => { message = prompt; return false; };
+  await descendants(app.list).find(el => el.textContent === 'Delete permanently').events.click[0]();
+  assert.match(message,/localhost:5432\/test/);
+  assert.match(message,/memok_archive/);
+  assert.match(message,/Markdown/);
+});

@@ -7,7 +7,7 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
-use toml_edit::{Array, DocumentMut, value};
+use toml_edit::{DocumentMut, value};
 
 pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
     let old = clients::read_config(path)?;
@@ -73,13 +73,19 @@ pub fn run(path: &Path, args: &[String]) -> io::Result<()> {
                 ))
             }
             "--archive" => {
-                config["excluded_directories"] = value(
-                    [argument(option, args.next())?]
-                        .into_iter()
-                        .collect::<Array>(),
-                )
+                let folder = argument(option, args.next())?;
+                if folder == "-" {
+                    return Err(io::Error::other(
+                        "Specify an archive directory or use --clear-exclusions",
+                    ));
+                }
+                update_exclusions(&mut config, folder)?;
             }
-            "--include-archive" => config["excluded_directories"] = value(Array::new()),
+            "--clear-exclusions" => update_exclusions(&mut config, "-")?,
+            "--include-archive" => config["excluded_directories"]
+                .as_array_mut()
+                .ok_or_else(|| io::Error::other("Invalid exclusions"))?
+                .retain(|entry| entry.as_str() != Some("Archive")),
             "--client" | "--client-write" => clients.push((
                 Client::parse(argument(option, args.next())?)?,
                 option == "--client-write",

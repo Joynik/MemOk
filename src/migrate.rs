@@ -157,30 +157,9 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
         }
         owns_target = true;
         let mut journal = index::Journal::Pending(Vec::new());
-        let (written, verified) = match backend {
-            "qdrant" => {
-                let store = index::Qdrant::connect(&config.index)?;
-                let count = store
-                    .sync(&vaults, &config.ollama, true, dimension, &mut journal)?
-                    .complete()?;
-                (count, store.note_count()?)
-            }
-            "sqlite" => {
-                let mut store = index::sqlite::Store::connect(&config.index)?;
-                let count = store
-                    .sync(&vaults, &config.ollama, true, dimension, &mut journal)?
-                    .complete()?;
-                (count, store.note_count()?)
-            }
-            "postgres" => {
-                let mut store = index::postgres::Store::connect(&config.index)?;
-                let count = store
-                    .sync(&vaults, &config.ollama, true, dimension, &mut journal)?
-                    .complete()?;
-                (count, store.note_count()?)
-            }
-            _ => unreachable!("validated backend"),
-        };
+        let (report, verified) =
+            index::run_store(&config, &vaults, true, dimension, &mut journal, true)?;
+        let written = report.complete()?;
         if written != verified {
             return Err(io::Error::other("Migration index verification failed"));
         }
@@ -197,18 +176,10 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
                 )));
             }
         }
-        if fs::read_to_string(path)? != original {
-            return Err(io::Error::other(
-                "Configuration changed while indexing. Run migration again.",
-            ));
-        }
-        let directory = path
-            .parent()
-            .ok_or_else(|| io::Error::other("Configuration path has no parent"))?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(proposed.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(path).map_err(io::Error::other)?;
+        let _writers = crate::workspace::lock(path)?;
+        journal.verify(&vaults)?;
+        crate::storage::remember(path, &current)?;
+        crate::clients::replace_config(path, Some(&original), &proposed)?;
         // The index is active. A journal error must not remove the live index.
         if let Err(error) = journal.publish() {
             eprintln!("memok: journal update failed, retry on next scan: {error}");
@@ -242,7 +213,11 @@ fn apply(path: &Path, options: Options<'_>, reservation: Option<&fs::File>) -> i
         eprintln!("memok: could not save index state: {error}");
     }
     let verified = result?;
-    println!("Activated {backend} index for {verified} notes using {model}. Restart MCP clients.");
+    if reservation.is_none() {
+        println!(
+            "Activated {backend} index for {verified} notes using {model}. Restart MCP clients."
+        );
+    }
     Ok(())
 }
 

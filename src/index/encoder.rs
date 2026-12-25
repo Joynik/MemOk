@@ -25,13 +25,7 @@ fn open() -> io::Result<Connection> {
 
 impl<'a> Encoder<'a> {
     pub fn new(settings: &'a Settings, dimension: usize, force: bool) -> Self {
-        let mut profile = Sha256::new();
-        profile.update(b"passage-v1");
-        for field in [&settings.model, &settings.url] {
-            profile.update(field.len().to_le_bytes());
-            profile.update(field.as_bytes());
-        }
-        profile.update(dimension.to_le_bytes());
+        let profile = Sha256::new().chain_update(settings.profile(dimension));
         let cache = if dimension == 0 {
             None
         } else {

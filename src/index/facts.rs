@@ -3,7 +3,7 @@ use crate::{ollama::Ollama, text::fold, vault::Vaults};
 use serde_json::{Value, json};
 use std::io;
 
-fn cosine(a: &[f32], b: &[f32]) -> f64 {
+pub(super) fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let (dot, aa, bb) = a.iter().zip(b).fold((0., 0., 0.), |(d, l, r), (&x, &y)| {
         let (x, y) = (f64::from(x), f64::from(y));
         (d + x * y, l + x * x, r + y * y)

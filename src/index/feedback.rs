@@ -77,15 +77,15 @@ pub(super) fn load(config: &Path, query: &str) -> io::Result<Votes> {
     .map_err(io::Error::other)
 }
 
+pub(super) fn vote(votes: &Votes, hit: &Hit) -> i8 {
+    votes
+        .get(&note_id(&hit.vault, &hit.path))
+        .copied()
+        .unwrap_or_default()
+}
+
 pub(super) fn apply(votes: &Votes, hits: &mut [Hit]) {
     if !votes.is_empty() {
-        hits.sort_by_cached_key(|h| {
-            std::cmp::Reverse(
-                votes
-                    .get(&note_id(&h.vault, &h.path))
-                    .copied()
-                    .unwrap_or_default(),
-            )
-        });
+        hits.sort_by_cached_key(|h| std::cmp::Reverse(vote(votes, h)));
     }
 }

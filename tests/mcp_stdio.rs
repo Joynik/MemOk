@@ -1135,7 +1135,7 @@ fn feedback_changes_only_the_rated_query_and_can_be_cleared() {
         Session::connect(&home, false).tool("search_feedback", vote.clone())["isError"],
         true
     );
-    text(&m.tool("search_feedback", vote.clone()));
+    text(&m.tool("search_feedback", vote));
     assert!(text(&m.tool("search_vault", query.clone())).contains(other));
     assert!(!text(&m.tool("search_vault", json!({"query":"timetable","limit":1}))).contains(other));
     text(&m.tool(
@@ -1365,4 +1365,1012 @@ fn full_and_filtered_codex_sessions_advertise_individual_tools() {
     assert!(!full.to_string().contains("memok_write"));
     assert_eq!(list("codex_cli_rs", &[]), full);
     assert_ne!(list("test", &[]), full);
+}
+
+#[test]
+fn review_archive_flags_preserve_custom_exclusions() {
+    let home = sqlite_fixture();
+    let path = home.path().join(".config/memok/config.toml");
+    let data = fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"Archive\"", "\"Archive\", \"Private\"");
+    fs::write(&path, data).unwrap();
+    for options in [&["--include-archive"][..], &["--archive", "Legacy"]] {
+        assert!(
+            Command::new(BIN)
+                .env("HOME", home.path())
+                .arg("init")
+                .args(options)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let t: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            t["excluded_directories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d.as_str() == Some("Private"))
+        );
+    }
+}
+
+#[test]
+fn review_memory_files_are_reserved() {
+    let home = sqlite_fixture();
+    let mut m = Session::connect(&home, true);
+    let key = json!({"scope":"project","owner":"example","key":"db","value":"sql","source":"a.md"});
+    let path = json_tool(&mut m, "remember", key.clone())["filepath"].clone();
+    symlink(".memok-memory", home.path().join("vault/alias")).unwrap();
+    for filepath in [path, json!("alias/project/example/db.md")] {
+        for name in ["write_file", "append_content", "edit_note", "move_note"] {
+            assert_eq!(m.tool(name,json!({"filepath":filepath,"content":"oops","destination":"other.md","find":"sql"}))["isError"],true);
+        }
+    }
+    assert_eq!(
+        json_tool(&mut m, "recall_memory", key)["current"],
+        json!({"sql":["a.md"]})
+    );
+}
+
+#[test]
+fn review_next_heading_survives_section_edit() {
+    let home = fixture();
+    fs::write(
+        home.path().join("vault/a.md"),
+        "## First\nSecond\n------\nkeep\n",
+    )
+    .unwrap();
+    let mut m = Session::connect(&home, true);
+    text(&m.tool(
+        "edit_note",
+        json!({"filepath":"a.md","section":"First","content":"new"}),
+    ));
+    assert_eq!(
+        text(&m.tool("get_file", json!({"filepath":"a.md","section":"Second"}))),
+        "keep\n"
+    );
+}
+
+#[test]
+fn review_literal_edit_round_trips_crlf() {
+    let home = fixture();
+    let path = home.path().join("vault/a.md");
+    fs::write(&path, "first\r\nsecond\r\n").unwrap();
+    let mut m = Session::connect(&home, true);
+    let read = m.tool("get_file", json!({"filepath":"a.md"}));
+    text(&m.tool(
+        "edit_note",
+        json!({"filepath":"a.md","find":text(&read),"content":"new\nline\n"}),
+    ));
+    assert_eq!(fs::read_to_string(path).unwrap(), "new\r\nline\r\n");
+}
+
+#[test]
+fn review_yaml_and_bounded_batch() {
+    let home = fixture();
+    let mut m = Session::connect(&home, true);
+    text(&m.tool(
+        "write_file",
+        json!({"filepath":"a.md","content":"---\ntags: [sample]\n...\nbody"}),
+    ));
+    let body = fs::read_to_string(home.path().join("vault/a.md")).unwrap();
+    assert!(body.split("---").nth(1).unwrap().contains("sample"));
+    assert!(
+        text(&m.tool(
+            "get_files_batch",
+            json!({"filepaths":["a.md","b.md"],"max_chars":20})
+        ))
+        .chars()
+        .count()
+            <= 20
+    );
+    assert_eq!(
+        m.tool("get_files_batch", json!({"filepaths":vec!["a.md";101]}))["isError"],
+        true
+    );
+}
+
+#[test]
+fn review_journal_paths_are_stable() {
+    let home = sqlite_fixture();
+    rebuild(&home);
+    let after =
+        json_tool(&mut Session::connect(&home, false), "changes", json!({}))["next_after"].clone();
+    let other = home.path().join("other");
+    fs::create_dir_all(other.join(".obsidian")).unwrap();
+    assert!(
+        Command::new(BIN)
+            .env("HOME", home.path())
+            .args(["init", "--vault"])
+            .arg(other)
+            .status()
+            .unwrap()
+            .success()
+    );
+    rebuild(&home);
+    assert_eq!(
+        json_tool(
+            &mut Session::connect(&home, false),
+            "changes",
+            json!({"after":after})
+        )["changes"],
+        json!([])
+    );
+}
+
+#[test]
+fn review_proposals_are_scoped_deduplicated_and_explicit() {
+    let home = sqlite_fixture();
+    let mut m = Session::connect(&home, true);
+    let args = json!({"scope":"project","owner":"sample","key":"database","value":"SQLite","source":"a.md"});
+    let first = json_tool(&mut m, "propose_memory", args.clone());
+    let repeat = json_tool(&mut m, "propose_memory", args.clone());
+    assert_eq!(repeat["id"], first["id"]);
+    assert_eq!(
+        json_tool(&mut m, "recall_memory", args.clone())["current"],
+        json!({})
+    );
+    let mut reader = Session::connect(&home, false);
+    assert_eq!(
+        json_tool(&mut reader, "list_proposals", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let accept = json!({"id":first["id"],"decision":"accept"});
+    assert_eq!(
+        reader.tool("resolve_proposal", accept.clone())["isError"],
+        true
+    );
+    text(&m.tool("resolve_proposal", accept.clone()));
+    assert_eq!(
+        json_tool(&mut m, "recall_memory", args.clone())["current"],
+        json!({"SQLite":["a.md"]})
+    );
+    assert_eq!(m.tool("resolve_proposal", accept)["isError"], true);
+    assert_eq!(
+        json_tool(&mut reader, "list_proposals", json!({})),
+        json!([])
+    );
+    let mut alt = args;
+    alt["value"] = json!("Other");
+    let proposal = json_tool(&mut m, "propose_memory", alt);
+    assert_eq!(proposal["conflict"], true);
+    text(&m.tool(
+        "resolve_proposal",
+        json!({"id":proposal["id"],"decision":"reject"}),
+    ));
+}
+
+struct Panel {
+    child: Child,
+    agent: ureq::Agent,
+    base: String,
+    token: String,
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Panel {
+    fn start(home: &TempDir) -> Self {
+        let mut child = Command::new(BIN)
+            .env("HOME", home.path())
+            .args(["dashboard", "serve", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let base = line
+            .trim()
+            .strip_prefix("Dashboard running at ")
+            .unwrap()
+            .to_string();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let page = agent
+            .get(&base)
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        let token = page
+            .split_once("name=\"memok-token\" content=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        Self {
+            child,
+            base,
+            agent,
+            token,
+        }
+    }
+    fn post(&self, path: &str, data: Value, status: u16) -> Value {
+        let mut response = self
+            .agent
+            .post(format!("{}/api/{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_json(data)
+            .unwrap();
+        let data: Value = response.body_mut().read_json().unwrap();
+        assert_eq!(response.status(), status, "{path} {data}");
+        data
+    }
+    fn run(&self, data: Value) -> Value {
+        self.post("workspace", data, 200)
+    }
+}
+
+#[test]
+fn panel_restore_is_reversible_and_rechecks_preview() {
+    let home = sqlite_fixture();
+    let panel = Panel::start(&home);
+    let note = home.path().join("vault/b.md");
+    let mut writer = Session::connect(&home, true);
+    text(&writer.tool(
+        "append_content",
+        json!({"filepath":"b.md","content":" more"}),
+    ));
+    let id = panel.run(json!({"op":"history"}))[0]["id"].clone();
+    let preview = || panel.run(json!({"op":"preview","id":id}));
+    let old = preview();
+    assert_eq!(old["before"], "Second note");
+    assert_eq!(old["after"], "Second note more");
+    fs::write(&note, "external").unwrap();
+    panel.post(
+        "workspace",
+        json!({"op":"restore","id":id,"revision":old["revision"]}),
+        400,
+    );
+    assert_eq!(fs::read_to_string(&note).unwrap(), "external");
+    panel.run(json!({"op":"restore","id":id,"revision":preview()["revision"]}));
+    assert_eq!(fs::read_to_string(&note).unwrap(), "Second note");
+    let undo = panel.run(json!({"op":"history"}))[0]["id"].clone();
+    let latest = panel.run(json!({"op":"preview","id":undo}));
+    assert_eq!(latest["before"], "external");
+    panel.run(json!({"op":"restore","id":undo,"revision":latest["revision"]}));
+    assert_eq!(fs::read_to_string(&note).unwrap(), "external");
+}
+
+#[test]
+fn panel_memory_review_and_diagnostics() {
+    let home = sqlite_fixture();
+    rebuild(&home);
+    let panel = Panel::start(&home);
+    let mut writer = Session::connect(&home, true);
+    let mut key = json!({"scope":"agent","owner":"demo","key":"lang","source":"b.md","value":"EN"});
+    text(&writer.tool("remember", key.clone()));
+    key["value"] = json!("RU");
+    let p = json_tool(&mut writer, "propose_memory", key.clone());
+    let read = || panel.run(json!({"op":"memory"}));
+    assert_eq!(read()["proposals"][0]["current"]["EN"], json!(["b.md"]));
+    let pending = read();
+    panel.run(json!({"op":"resolve","decision":"accept","id":p["id"],
+        "vault":pending["vault"],"revision":pending["proposals"][0]["revision"]}));
+    assert_eq!(read()["entries"][0]["state"]["conflict"], true);
+    key["op"] = json!("decide");
+    key["action"] = json!("correct");
+    let view = read();
+    key["vault"] = view["vault"].clone();
+    key["revision"] = view["entries"][0]["state"]["revision"].clone();
+    panel.run(key);
+    assert_eq!(
+        read()["entries"][0]["state"]["current"],
+        json!({"RU":["b.md","Dashboard"]})
+    );
+    let result = panel.run(json!({"op":"diagnose","mode":"keyword","query":"Привет"}));
+    assert_eq!(result["details"][0]["line"], 1);
+    assert_eq!(result["details"][0]["coverage"], 1.);
+    assert_eq!(result["results"][0]["path"], "a.md");
+}
+
+#[test]
+fn panel_switches_indexes_and_prune_records_removed_notes() {
+    let home = sqlite_fixture();
+    rebuild(&home);
+    let panel = Panel::start(&home);
+    let read = || panel.run(json!({"op":"storage"}));
+    assert_eq!(read()["active"]["name"], "memok");
+    panel.post("reindex/full", json!({}), 202);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while panel
+        .agent
+        .get(format!("{}/api/reindex/status", panel.base))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json::<Value>()
+        .unwrap()["busy"]
+        == true
+    {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let inventory = read();
+    let old = &inventory["previous"][0];
+    assert_eq!(old["name"], "memok");
+    let switched = panel.run(json!({"op":"rollback","id":old["id"]}));
+    assert_eq!(switched["active"]["name"], "memok");
+    panel.post(
+        "workspace",
+        json!({"op":"delete_index","id":old["id"]}),
+        400,
+    );
+    let new = &switched["previous"][0];
+    assert_eq!(new["name"], inventory["active"]["name"]);
+    panel.run(json!({"op":"delete_index","id":new["id"]}));
+    assert_eq!(read()["previous"], json!([]));
+    let mut reader = Session::connect(&home, false);
+    let cursor = json_tool(&mut reader, "changes", json!({}))["next_after"].clone();
+    for file in ["a.md", "b.md"] {
+        fs::remove_file(home.path().join("vault").join(file)).unwrap();
+    }
+    assert_eq!(panel.post("prune", json!({}), 200)["deleted"], 2);
+    let delta = json_tool(&mut reader, "changes", json!({"after":cursor}));
+    assert_eq!(delta["changes"].as_array().unwrap().len(), 2);
+    assert!(
+        delta["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["kind"] == "removed")
+    );
+}
+
+#[test]
+fn sqlite_graph_honors_ambiguous_names_and_reverse_links_across_hops() {
+    let home = sqlite_fixture();
+    let root = home.path().join("vault");
+    fs::create_dir(root.join("more")).unwrap();
+    fs::write(root.join("more/b.md"), "ambiguous").unwrap();
+    fs::write(root.join("other.md"), "[[more/b]]").unwrap();
+    fs::write(root.join("third.md"), "[[other]]").unwrap();
+    rebuild(&home);
+    let mut reader = Session::connect(&home, false);
+    let mut links = |name| reader.tool("get_note_connections", json!({"filepath":name,"hops":2}));
+    assert!(text(&links("a.md")).contains("No linked"));
+    let related = links("more/b.md");
+    assert!(text(&related).contains("third.md"));
+    assert!(!text(&related).contains("a.md"));
+    fs::remove_file(root.join("more/b.md")).unwrap();
+    rebuild(&home);
+    assert!(text(&links("a.md")).contains("Second note"));
+}
+
+#[test]
+fn panel_reconfirms_old_memory_without_duplicating_sources() {
+    let home = sqlite_fixture();
+    let panel = Panel::start(&home);
+    let dir = home.path().join("vault/.memok-memory/project/test");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lang.md"),"- [memory] {\"time\":\"2000-01-01T00:00:00Z\",\"action\":\"add\",\"value\":\"RU\",\"source\":\"Dashboard\"}\n").unwrap();
+    let read = || panel.run(json!({"op":"memory"}))["entries"][0].clone();
+    assert_eq!(read()["stale"], true);
+    let view = panel.run(json!({"op":"memory"}));
+    panel.run(json!({"op":"decide","scope":"project","owner":"test","key":"lang","action":"add","value":"RU",
+        "vault":view["vault"],"revision":view["entries"][0]["state"]["revision"]}));
+    assert_eq!(read()["stale"], false);
+    assert_eq!(read()["state"]["current"], json!({"RU":["Dashboard"]}));
+}
+
+fn mock_embeddings(
+    home: &TempDir,
+    model: &str,
+    requests: usize,
+    edit: bool,
+) -> std::thread::JoinHandle<Vec<usize>> {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let file = home.path().join(".config/memok/config.toml");
+    let mut table: toml::Table = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    table["ollama"]["url"] = format!("http://{}", server.server_addr()).into();
+    table["ollama"]["model"] = model.into();
+    fs::write(&file, toml::to_string(&table).unwrap()).unwrap();
+    let vault = home.path().join("vault");
+    std::thread::spawn(move || {
+        let mut batches = vec![];
+        for step in 0..requests {
+            let mut request = server
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            let data: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            let inputs = data["input"].as_array().unwrap();
+            if edit && step == 1 {
+                let file = if inputs[0].as_str().unwrap().contains("Second") {
+                    "b.md"
+                } else {
+                    "a.md"
+                };
+                fs::write(vault.join(file), "Updated while migrating").unwrap();
+            }
+            batches.push(inputs.len());
+            request
+                .respond(tiny_http::Response::from_string(
+                    json!({"embeddings":vec![[1.,0.];inputs.len()]}).to_string(),
+                ))
+                .unwrap();
+        }
+        batches
+    })
+}
+
+#[test]
+fn sqlite_batches_short_notes_but_rejects_another_embedding_endpoint() {
+    let home = sqlite_fixture();
+    let initial = mock_embeddings(&home, "demo", 2, false);
+    rebuild(&home);
+    assert_eq!(initial.join().unwrap(), [1, 2]);
+    let next = mock_embeddings(&home, "demo", 1, false);
+    let result = Command::new(BIN)
+        .env("HOME", home.path())
+        .arg("reindex")
+        .output()
+        .unwrap();
+    next.join().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("profile mismatch"));
+}
+
+#[test]
+fn stale_migration_preserves_active_storage_and_configuration() {
+    let home = sqlite_fixture();
+    rebuild(&home);
+    let worker = mock_embeddings(&home, "none", 3, true);
+    let file = home.path().join(".config/memok/config.toml");
+    let before = fs::read_to_string(&file).unwrap();
+    let result = Command::new(BIN)
+        .env("HOME", home.path())
+        .args(["migrate", "--embedding-model", "demo", "--yes"])
+        .output()
+        .unwrap();
+    worker.join().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("changed during rebuild"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    assert!(file.with_file_name("memok.sqlite3").exists());
+}
+
+#[test]
+fn storage_detects_existing_local_rebuilds_and_ignores_unrelated_files() {
+    let home = sqlite_fixture();
+    rebuild(&home);
+    let dir = home.path().join(".config/memok");
+    fs::copy(
+        dir.join("memok.sqlite3"),
+        dir.join("memok_1234567891234567890_123.sqlite3"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("memok_1234567891234567890_124.sqlite3"),
+        "unrelated",
+    )
+    .unwrap();
+    let panel = Panel::start(&home);
+    let inventory = panel.run(json!({"op":"storage"}));
+    assert_eq!(inventory["previous"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        inventory["previous"][0]["name"],
+        "memok_1234567891234567890_123"
+    );
+    assert_eq!(inventory["previous"][0]["available"], true);
+}
+
+#[test]
+fn logs_tail_starts_at_a_line_boundary_and_handles_an_unterminated_line() {
+    let home = fixture();
+    let path = home.path().join(".config/memok/memok.log");
+    fs::write(&path, format!("older\n{}\nlast", "я".repeat(8193))).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    let result = Command::new(BIN)
+        .env("HOME", home.path())
+        .args(["logs", "-n", "2"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        format!("{}\nlast", "я".repeat(8193))
+    );
+}
+
+#[test]
+fn journal_upgrade_preserves_prior_multi_vault_events() {
+    let home = sqlite_fixture();
+    let other = home.path().join("other");
+    fs::create_dir_all(other.join(".obsidian")).unwrap();
+    assert!(
+        Command::new(BIN)
+            .env("HOME", home.path())
+            .args(["init", "--vault"])
+            .arg(other)
+            .status()
+            .unwrap()
+            .success()
+    );
+    rebuild(&home);
+    let db = rusqlite::Connection::open(home.path().join(".config/memok/changes.sqlite3")).unwrap();
+    db.execute_batch("PRAGMA user_version=0;UPDATE current SET path='vault/'||path;UPDATE events SET path='vault/'||path;").unwrap();
+    drop(db);
+    rebuild(&home);
+    let state = json_tool(&mut Session::connect(&home, false), "changes", json!({}));
+    assert_eq!(state["changes"].as_array().unwrap().len(), 2, "{state}");
+    assert_eq!(state["changes"][0]["path"], "vault/a.md");
+}
+
+#[test]
+fn standby_can_request_a_scan_and_take_over_after_exit() {
+    let home = sqlite_fixture();
+    let config = home.path().join(".config/memok/config.toml");
+    let mut table: toml::Table = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    table["auto_index"] = true.into();
+    table["watch_mode"] = "poll".into();
+    table["poll_interval_seconds"] = 3600.into();
+    fs::write(&config, toml::to_string(&table).unwrap()).unwrap();
+    let first = Session::connect(&home, false);
+    let wait_for = |previous: &Value| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status: Value = fs::read(config.with_file_name("index-state.json"))
+                .ok()
+                .and_then(|s| serde_json::from_slice(&s).ok())
+                .unwrap_or_default();
+            if status["status"] == "ready" && status["updated_at"] != *previous {
+                return status["updated_at"].clone();
+            }
+            assert!(std::time::Instant::now() < deadline, "{status}");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    };
+    let ready = wait_for(&Value::Null);
+    let mut second = Session::connect(&home, false);
+    let note = home.path().join("vault/b.md");
+    fs::write(&note, "standbytest").unwrap();
+    text(&second.tool("reindex_vault", json!({})));
+    let refreshed = wait_for(&ready);
+    assert!(text(&second.tool("search_vault", json!({"query":"standbytest"}))).contains("b.md"));
+    fs::write(note, "handofftest").unwrap();
+    drop(first);
+    wait_for(&refreshed);
+    assert!(text(&second.tool("search_vault", json!({"query":"handofftest"}))).contains("b.md"));
+}
+
+#[test]
+fn automatic_proposals_only_accept_nonconflicting_evidence() {
+    let home = sqlite_fixture();
+    let file = home.path().join(".config/memok/config.toml");
+    let mut table: toml::Table = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    table["memory_auto_accept"] = true.into();
+    fs::write(file, toml::to_string(&table).unwrap()).unwrap();
+    let mut client = Session::connect(&home, true);
+    let mut args =
+        json!({"scope":"user","owner":"demo","key":"language","value":"RU","source":"a.md"});
+    assert_eq!(
+        json_tool(&mut client, "propose_memory", args.clone())["saved"],
+        true
+    );
+    args["value"] = json!("EN");
+    let next = json_tool(&mut client, "propose_memory", args.clone());
+    assert_eq!(next["conflict"], true);
+    assert_eq!(
+        json_tool(&mut client, "recall_memory", args)["current"],
+        json!({"RU":["a.md"]})
+    );
+    assert_eq!(
+        json_tool(&mut client, "list_proposals", json!({}))[0]["id"],
+        next["id"]
+    );
+}
+
+#[test]
+fn failed_qdrant_delete_leaves_changes_cursor_untouched() {
+    let home = sqlite_fixture();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let file = home.path().join(".config/memok/config.toml");
+    let mut table: toml::Table = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let url = format!("http://{}", server.server_addr());
+    table["ollama"]["url"] = url.clone().into();
+    table["ollama"]["model"] = "demo".into();
+    table["index"]["backend"] = "qdrant".into();
+    table["index"]["qdrant_url"] = url.into();
+    fs::write(&file, toml::to_string(&table).unwrap()).unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut points = std::collections::BTreeMap::<String, Value>::new();
+        let mut reject = true;
+        loop {
+            let mut request = server
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            let mut finished = false;
+            let mut status = 200;
+            let data = match request.url() {
+                "/api/embed" => json!({"embeddings":[[1.,0.]]}),
+                "/collections/memok" => json!({"result":{"config":{
+                    "params":{"vectors":{"dense":{"size":2,"distance":"Cosine"}},"sparse_vectors":{"bm25":{"modifier":"idf"}}},
+                    "metadata":{"memok_model":"demo","memok_search_profile":"bm25-russian-v1"}
+                }}}),
+                "/collections/memok/points/scroll" => {
+                    json!({"result":{"points":points.values().collect::<Vec<_>>()}})
+                }
+                "/collections/memok/points?wait=true" => {
+                    let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                    for point in body["points"].as_array().unwrap() {
+                        points.insert(point["id"].to_string(), point.clone());
+                    }
+                    json!({"result":true})
+                }
+                "/collections/memok/points/delete?wait=true" => {
+                    if reject {
+                        status = 500;
+                        reject = false;
+                    } else {
+                        finished = true;
+                    }
+                    json!({"result":true})
+                }
+                path => panic!("Unexpected request {path}"),
+            };
+            request
+                .respond(
+                    tiny_http::Response::from_string(data.to_string()).with_status_code(status),
+                )
+                .unwrap();
+            if finished {
+                break;
+            }
+        }
+    });
+    rebuild(&home);
+    let mut reader = Session::connect(&home, false);
+    let cursor = json_tool(&mut reader, "changes", json!({}))["next_after"].clone();
+    fs::remove_file(home.path().join("vault/b.md")).unwrap();
+    let failed = Command::new(BIN)
+        .env("HOME", home.path())
+        .arg("reindex")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("500"));
+    assert_eq!(
+        json_tool(&mut reader, "changes", json!({"after":cursor}))["changes"],
+        json!([])
+    );
+    rebuild(&home);
+    let delta = json_tool(&mut reader, "changes", json!({"after":cursor}));
+    assert_eq!(delta["changes"][0]["kind"], "removed");
+    assert_eq!(delta["changes"][0]["path"], "b.md");
+    worker.join().unwrap();
+}
+
+#[test]
+fn restoring_a_move_recreates_the_original_without_overwriting_the_destination() {
+    let home = sqlite_fixture();
+    let mut client = Session::connect(&home, true);
+    text(&client.tool(
+        "move_note",
+        json!({"filepath":"a.md","destination":"moved.md"}),
+    ));
+    let panel = Panel::start(&home);
+    let row = &panel.run(json!({"op":"history"}))[0];
+    assert_eq!(row["destination"], "moved.md");
+    let preview = panel.run(json!({"op":"preview","id":row["id"]}));
+    assert!(preview["current"].is_null());
+    let moved = home.path().join("vault/moved.md");
+    fs::write(&moved, "another version").unwrap();
+    panel.run(json!({"op":"restore","id":row["id"],"revision":preview["revision"]}));
+    assert_eq!(
+        fs::read_to_string(home.path().join("vault/a.md")).unwrap(),
+        "Привет мир [[b]]"
+    );
+    assert_eq!(fs::read_to_string(&moved).unwrap(), "another version");
+}
+
+#[test]
+fn large_history_preview_stays_bounded_and_restores_the_full_note() {
+    let home = sqlite_fixture();
+    let note = home.path().join("vault/a.md");
+    let initial = "Строка\n".repeat(25000);
+    fs::write(&note, &initial).unwrap();
+    let mut client = Session::connect(&home, true);
+    text(&client.tool("write_file", json!({"filepath":"a.md","content":"short"})));
+    let panel = Panel::start(&home);
+    let row = &panel.run(json!({"op":"history"}))[0];
+    let preview = panel.run(json!({"op":"preview","id":row["id"]}));
+    assert_eq!(preview["truncated"], true);
+    assert_eq!(preview["before"].as_str().unwrap().lines().count(), 20000);
+    panel.run(json!({"op":"restore","id":row["id"],"revision":preview["revision"]}));
+    assert_eq!(fs::read_to_string(note).unwrap(), initial);
+}
+
+#[test]
+fn dashboard_rejects_stale_decisions_and_vault_switches() {
+    let home = sqlite_fixture();
+    let panel = Panel::start(&home);
+    let mut writer = Session::connect(&home, true);
+    let mut key =
+        json!({"scope":"project","owner":"test","key":"db","source":"a.md","value":"SQLite"});
+    text(&writer.tool("remember", key.clone()));
+    let mut proposed = key.clone();
+    proposed["value"] = json!("PG");
+    let p = json_tool(&mut writer, "propose_memory", proposed);
+    let list = || panel.run(json!({"op":"memory"}));
+    let initial = list();
+    key["op"] = json!("decide");
+    key["action"] = json!("correct");
+    key["vault"] = initial["vault"].clone();
+    key["revision"] = initial["entries"][0]["state"]["revision"].clone();
+    let config = home.path().join(".config/memok/config.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let other = home.path().join("other/.memok-memory/project/test");
+    fs::create_dir_all(&other).unwrap();
+    let ledger = home.path().join("vault/.memok-memory/project/test/db.md");
+    fs::copy(&ledger, other.join("db.md")).unwrap();
+    fs::write(&config, original.replace("/vault", "/other")).unwrap();
+    panel.post("workspace", key.clone(), 409);
+    assert_eq!(
+        fs::read(&ledger).unwrap(),
+        fs::read(other.join("db.md")).unwrap()
+    );
+    fs::write(&config, original).unwrap();
+    text(&writer.tool(
+        "remember",
+        json!({"scope":"project","owner":"test","key":"db","source":"b.md","value":"new"}),
+    ));
+    let before = fs::read(&ledger).unwrap();
+    panel.post("workspace", key, 409);
+    panel.post(
+        "workspace",
+        json!({"op":"resolve","id":p["id"],"decision":"correct",
+        "vault":initial["vault"],"revision":initial["proposals"][0]["revision"]}),
+        409,
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+    assert_eq!(list()["proposals"][0]["id"], p["id"]);
+}
+
+#[test]
+fn dashboard_memory_summary_defers_events() {
+    let home = sqlite_fixture();
+    let panel = Panel::start(&home);
+    let mut writer = Session::connect(&home, true);
+    let key = json!({"scope":"user","owner":"me","key":"db","source":"b.md","value":"SQLite"});
+    text(&writer.tool("remember", key.clone()));
+    let list = panel.run(json!({"op":"memory"}));
+    let state = &list["entries"][0]["state"];
+    assert!(state.get("history").is_none());
+    assert_eq!(state["event_count"], 1);
+    let events=panel.run(json!({"op":"memory_history","scope":"user","owner":"me","key":"db","vault":list["vault"],"revision":state["revision"]}));
+    assert_eq!(events[0]["source"], "b.md");
+}
+
+#[test]
+fn dashboard_proposals_isolate_errors_and_skip_confirmed_sources() {
+    let home = sqlite_fixture();
+    let mut w = Session::connect(&home, true);
+    let mut key = json!({"scope":"user","owner":"me","key":"lang","source":"a.md","value":"RU"});
+    text(&w.tool("propose_memory", key.clone()));
+    text(&w.tool("remember", key.clone()));
+    key["source"] = json!("b.md");
+    text(&w.tool("propose_memory", key.clone()));
+    key["key"] = json!("bad");
+    text(&w.tool("propose_memory", key));
+    fs::write(
+        home.path().join("vault/.memok-memory/user/me/bad.md"),
+        "invalid",
+    )
+    .unwrap();
+    let list = Panel::start(&home).run(json!({"op":"memory"}));
+    let items = list["proposals"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["source"], "b.md");
+    assert_eq!(items[0]["conflict"], false);
+    assert!(items[1]["error"].as_str().unwrap().contains("bad.md"));
+}
+
+#[test]
+fn dashboard_rollback_respects_new_exclusions() {
+    let home = sqlite_fixture();
+    let dir = home.path().join("vault/Private");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("old.md"), "hiddenmarker").unwrap();
+    rebuild(&home);
+    let config = home.path().join(".config/memok/config.toml");
+    let mut table: toml::Table = toml::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    table["excluded_directories"]
+        .as_array_mut()
+        .unwrap()
+        .push("Private".into());
+    fs::write(&config, toml::to_string(&table).unwrap()).unwrap();
+    let panel = Panel::start(&home);
+    panel.post("reindex/full", json!({}), 202);
+    let start = std::time::Instant::now();
+    while panel
+        .agent
+        .get(format!("{}/api/reindex/status", panel.base))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json::<Value>()
+        .unwrap()["busy"]
+        == true
+    {
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::yield_now();
+    }
+    let before = fs::read(&config).unwrap();
+    let old = panel.run(json!({"op":"storage"}))["previous"][0]["id"].clone();
+    assert!(old.is_string());
+    panel.post("workspace", json!({"op":"rollback","id":old}), 400);
+    assert_eq!(fs::read(config).unwrap(), before);
+    assert_eq!(
+        panel.run(json!({"op":"diagnose","query":"hiddenmarker","mode":"keyword"}))["results"],
+        json!([])
+    );
+}
+
+#[test]
+fn dashboard_partial_inventory_recovers_after_retry() {
+    let home = sqlite_fixture();
+    rebuild(&home);
+    let file = home.path().join(".config/memok/config.toml");
+    let missing = home.path().join("absent");
+    let mut table: toml::Table = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    table["vaults"]
+        .as_array_mut()
+        .unwrap()
+        .push(missing.display().to_string().into());
+    fs::write(file, toml::to_string(&table).unwrap()).unwrap();
+    let panel = Panel::start(&home);
+    let stats = || {
+        panel
+            .agent
+            .get(format!("{}/api/stats", panel.base))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json::<Value>()
+            .unwrap()
+    };
+    let partial = stats();
+    assert_eq!(partial["db_ok"], true);
+    assert_eq!(partial["indexed_count"], 2);
+    assert!(partial["vault_file_count"].is_null());
+    assert!(partial["unindexed_count"].is_null());
+    assert!(partial["vault_errors"][missing.to_str().unwrap()].is_string());
+    fs::create_dir(missing).unwrap();
+    assert_eq!(stats()["vault_file_count"], 2);
+}
+
+#[test]
+fn dashboard_keyword_explanation_handles_punctuation() {
+    let home = sqlite_fixture();
+    fs::write(home.path().join("vault/b.md"), "first line\nSQLite here").unwrap();
+    rebuild(&home);
+    let panel = Panel::start(&home);
+    for q in ["SQLite?", "\"SQLite\"", "SQLite"] {
+        let result = panel.run(json!({"op":"diagnose","query":q,"mode":"keyword"}));
+        assert_eq!(result["details"][0]["line"], 2, "{q}");
+        assert_eq!(result["details"][0]["coverage"], 1.);
+    }
+}
+
+#[test]
+fn dashboard_empty_cache_reports_zero_despite_file_size() {
+    let home = sqlite_fixture();
+    let db =
+        rusqlite::Connection::open(home.path().join(".config/memok/embeddings.sqlite3")).unwrap();
+    db.execute_batch("CREATE TABLE vectors(key BLOB PRIMARY KEY,value BLOB NOT NULL); INSERT INTO vectors VALUES (x'01',x'01')").unwrap();
+    drop(db);
+    let panel = Panel::start(&home);
+    assert_eq!(panel.run(json!({"op":"storage"}))["vector_count"], 1);
+    for _ in 0..2 {
+        let data = panel.run(json!({"op":"clear_vectors"}));
+        assert_eq!(data["vector_count"], 0);
+        assert!(data["vectors"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn dashboard_history_boundaries_and_path_filter() {
+    let home = sqlite_fixture();
+    let panel = Panel::start(&home);
+    panel.run(json!({"op":"history"}));
+    let db =
+        rusqlite::Connection::open(home.path().join(".config/memok/review-data.sqlite3")).unwrap();
+    let root = home.path().join("vault").canonicalize().unwrap();
+    for i in 1..=201 {
+        db.execute("INSERT INTO revisions(vault,path,stamp,actor,operation) VALUES(?,?,'2026-01-01','test','write_file')",
+            rusqlite::params![root.to_str().unwrap(),if i%2==0{"a.md"}else{"b.md"}]).unwrap();
+        if matches!(i, 99 | 100 | 101 | 201) {
+            let mut before = Value::Null;
+            let mut remaining = i;
+            loop {
+                let page = panel.run(json!({"op":"history","paged":true,"before":before}));
+                let rows = page["rows"].as_array().expect("paged response");
+                assert_eq!(rows.len(), remaining.min(100));
+                remaining -= rows.len();
+                assert_eq!(page["has_more"], remaining > 0);
+                if remaining == 0 {
+                    break;
+                }
+                before = rows.last().unwrap()["id"].clone();
+            }
+        }
+    }
+    let page = panel.run(json!({"op":"history","paged":true,"path":"a.md"}));
+    assert_eq!(page["has_more"], false);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 100);
+    assert!(
+        page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["path"] == "a.md")
+    );
+}
+
+#[test]
+fn dashboard_rejects_missing_review_fields_even_after_reading() {
+    let home = sqlite_fixture();
+    let panel = Panel::start(&home);
+    let mut writer = Session::connect(&home, true);
+    let mut key =
+        json!({"scope":"project","owner":"demo","key":"db","source":"a.md","value":"SQLite"});
+    text(&writer.tool("remember", key.clone()));
+    key["op"] = json!("decide");
+    key["action"] = json!("correct");
+    let view = panel.run(json!({"op":"memory"}));
+    panel.post("workspace", key.clone(), 409);
+    key["vault"] = view["vault"].clone();
+    panel.post("workspace", key.clone(), 409);
+    key["revision"] = view["entries"][0]["state"]["revision"].clone();
+    panel.run(key.clone());
+    panel.post("workspace", key, 409);
+}
+
+#[test]
+fn proposal_correction_requires_review_of_new_evidence() {
+    let home = sqlite_fixture();
+    let mut writer = Session::connect(&home, true);
+    let mut key =
+        json!({"scope":"project","owner":"demo","key":"db","source":"a.md","value":"SQLite"});
+    let initial = json_tool(&mut writer, "propose_memory", key.clone());
+    key["value"] = json!("PG");
+    text(&writer.tool("remember", key.clone()));
+    let mut decision = json!({"id":initial["id"],"decision":"correct"});
+    assert_eq!(
+        writer.tool("resolve_proposal", decision.clone())["isError"],
+        true
+    );
+    decision["revision"] = initial["revision"].clone();
+    assert_eq!(
+        writer.tool("resolve_proposal", decision.clone())["isError"],
+        true
+    );
+    let pending = json_tool(&mut writer, "list_proposals", json!({}));
+    assert_eq!(pending[0]["current"], json!({"PG":["a.md"]}));
+    decision["revision"] = pending[0]["revision"].clone();
+    text(&writer.tool("resolve_proposal", decision));
+    assert_eq!(
+        json_tool(&mut writer, "recall_memory", key)["current"],
+        json!({"SQLite":["a.md"]})
+    );
 }
