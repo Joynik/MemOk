@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## 0.8.0 — 2026-12-25
+
+### Added
+
+- Review memory, resolve proposed facts, preview note changes and restore earlier versions.
+- Explain search matches, compare local models and manage previous indexes and vector cache.
+- Add `propose_memory`, `list_proposals` and `resolve_proposal` to indexed MCP sessions.
+
+### Changed
+
+- Share background scanning between clients, reuse unchanged file hashes, batch short SQLite notes
+  for Ollama and traverse indexed SQLite links.
+- Limit batch reads to 100 files and 8 MiB. Support `max_chars` and read logs from the tail.
+
+### Fixed
+
+- Recheck writes before replacement and reserve the memory ledger for memory tools.
+- Preserve unrelated archive exclusions, CRLF edits, adjacent headings and YAML terminators.
+- Verify embedding origins and staged content. Keep change events consistent across pruning, failed
+  deletes, and vault configuration changes.
+- Preserve dashboard diagnostics when statistics fail. Report missing vaults and distinguish
+  unavailable totals from zero. Explain punctuation in search queries and show matching lines.
+- Keep review filters and history pages, load memory events on demand and flag external changes.
+  Keep section headings visible and controls within narrow screens.
+- Reject stale decisions and unsafe index rollbacks. Preserve unrelated PostgreSQL objects during
+  index cleanup. Hide confirmed proposals and disable cleanup for empty vector caches.
+
 ## 0.7.0 — 2026-12-23
 
 ### Added
