@@ -52,7 +52,7 @@ to grant write access.
 | `memok status`, `memok logs` | Check service health and read the logs. |
 | `memok vaults` | List the configured folders. |
 | `memok open` | Open selected Markdown files in Obsidian. |
-| `memok dashboard` | Open the dashboard in your browser. |
+| `memok dashboard` | [Review memory, restore notes, compare models and manage indexes](guide.md#review-memory-and-recover-notes). |
 | `memok doctor` | Find missing index entries, duplicate notes and unresolved links. |
 | `memok import-chats FILE --into FOLDER [--capture-decisions] [--dry-run]` | Import ChatGPT or Claude JSON as Markdown. |
 | `memok reindex` | Rebuild the search index. |
@@ -82,6 +82,7 @@ The table assumes an indexed configuration. Write tools require `--allow-write`.
 | `simple_search` | Find exact text in the first configured folder. |
 | `recent_changes` | List recently changed Markdown files in the first configured folder. |
 | `search_vault` | Search indexed files by keyword, meaning, or both. |
+| `propose_memory`, `list_proposals`, `resolve_proposal` | Queue, review and resolve proposed facts. |
 | `remember`, `recall_memory` | Record and recall scoped facts with sources and correction history. |
 | `search_feedback` | Promote, demote or reset a result for the same query with write access. |
 | `get_note_connections` | Find related files through indexed Markdown wikilinks. |

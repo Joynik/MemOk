@@ -73,6 +73,9 @@ MemOk indexes `.md` files regardless of extension case. It skips hidden entries 
 If your vault contains a checkout under `tmp/`, add `"tmp"` to the exclusion list. Exclusions
 control scanning. Clients can still read files by explicit path.
 
+Use `memok init --archive NAME` to add a folder. Use `--include-archive` to remove just `Archive`.
+Only use `--clear-exclusions` when you intend to clear the entire list.
+
 ## Configure search and indexing
 
 Run `memok reindex` after setting up your search backend. MCP clients can use `reindex_vault` to
@@ -83,7 +86,8 @@ health and the last indexing state.
 Use `search_vault` for keyword, semantic, or hybrid search. Keyword search uses the index's text
 search and can work while Ollama is unavailable. Semantic search uses the configured embedding
 model. Hybrid search combines both methods. Pass `graph_expand = true` through MCP to include direct
-neighbors. Use `explain = true` to see the search mode and literal terms found in each preview. The
+neighbors. Use `explain = true` for the mode, matching words, term coverage, vote and source line
+when the excerpt still matches the file. Semantic searches can report passage similarity. The
 `vault` filter also applies to linked notes. Use an absolute vault path or its `@UUID` to select one
 of several same-named vaults. Both `graph_expand` and `get_note_connections` use indexed content.
 Changes to wikilinks appear after indexing. Use `simple_search` to look for literal text in the
@@ -93,6 +97,10 @@ MemOk batches rapid file changes while MCP runs. Set `auto_index = false` to ind
 The default `watch_mode = "auto"` watches local folders and polls network mounts. Use
 `watch_mode = "poll"` to poll all vaults or `watch_mode = "native"` to prefer filesystem events.
 `poll_interval_seconds` defaults to 10 for vaults selected for polling.
+
+One MCP process watches each configuration. Other clients can request scans and take over when the
+owner exits. The worker compares file identity, size and timestamps on repeat scans. It rechecks the
+contents after five minutes. A full reindex bypasses these checks.
 
 MCP reads the current configuration for each tool call. The background worker checks for changes
 about once a second while idle. It rebuilds folder watches after configuration changes. An active
@@ -158,6 +166,9 @@ These are extracts. They need no extra model. A short extract may miss a qualifi
 before quoting or editing. `max_chars` limits the combined search response or the selected file
 content after extraction. It counts Unicode characters, not model tokens. It can cut a result short.
 
+Use `get_files_batch` for 1–100 files. The combined text limit is 8 MiB including headers. Set
+`max_chars` to stop early. Use `get_file` with a line range for larger files.
+
 Add `permalink: main/trains` to YAML and refresh the index. Use
 `{"filepath":"memory://main/trains"}` with `get_file`. Keep that field unchanged when moving a note.
 Duplicate or stale links require a refresh or a unique value.
@@ -177,7 +188,15 @@ Comparisons use exact values for the same key. They do not infer contradictions 
 The first vault holds append-only Markdown records under `.memok-memory/<scope>/<owner>/<key>.md`.
 Keep that hidden folder in Git if you want to synchronize it. MemOk excludes the memory folder from
 vault scans even if an ignore rule includes it. Scopes organize information. Anyone with direct
-vault access can still read the files.
+vault access can still read the files. Ordinary MCP file tools cannot change the memory folder.
+
+For unconfirmed facts, use `propose_memory` with the same fields as the example above.
+`list_proposals` shows pending items and current values. With write access, use `resolve_proposal`
+after approval. Pass `id` and a decision of `accept`, `correct` or `reject`. Accept keeps
+alternative values. Correct retires them and requires the reviewed `revision` from `list_proposals`.
+Reject discards only the proposal. To accept nonconflicting proposals automatically, set
+`memory_auto_accept = true` above the first TOML section. The default is false. Direct `remember`
+calls still save confirmed facts.
 
 Use `search_feedback` with write access and `{"query":"train","filepath":"plans.md","rating":"up"}`.
 Use `down` or `clear` to demote or reset. Votes reorder existing candidates for the same trimmed,
@@ -307,7 +326,44 @@ service URL for remote databases first. Add `--dry-run` to check the target and 
 MemOk builds a separate index and activates it after verification. The previous index stays in its
 original SQLite file, Qdrant collection or PostgreSQL schema. MCP picks up the active index on its
 next request. Use **Safe Rebuild** in the dashboard to build a replacement index with the current
-settings.
+settings. If notes change during verification, retry the rebuild. Run **Safe Rebuild** after
+changing the Ollama endpoint or when an older index lacks its embedding profile.
+
+## Review memory and recover notes
+
+Open `memok dashboard`. Live updates flag changes from other clients without closing open previews.
+Select **Refresh** to load them. Use **Re-index** for routine updates. Open **Maintenance** to
+rebuild or prune an index.
+
+1. **Memory** shows proposed and confirmed facts, sources and corrections. Filter by scope, owner or
+   key. Select **Conflict** to resolve competing values. Expand **History** to load events for one
+   fact. MemOk flags records without activity for 90 days. If another client changes the record or
+   the primary vault, review the refreshed values before confirming.
+2. **History** lists changes made through MCP and dashboard restores. Search by path or group the
+   current page by note. Use **Older** and **Newer** to navigate. Select **Preview** to see the
+   client name, time and affected lines. Review the current file before restoring. MemOk checks the
+   revision again and saves the displaced version for undo. Restoring a move recreates the old path
+   and keeps the destination. New files have no prior version.
+3. **Search** offers **Explain results** and **Compare local models**. Comparison scores the same
+   returned passages with E5 Small and MiniLM. The first comparison may download both models. It
+   leaves the active index unchanged. Passage scores can differ from search scores.
+4. **Storage** shows local disk usage and previous indexes. Activate a compatible index to switch
+   back, then refresh indexing for recent edits. The dashboard can clear the vector cache and delete
+   eligible inactive indexes after confirmation. Remote sizes appear as a dash. Activation checks
+   the current vault paths and exclusions. Rebuild if an old index contains unavailable notes.
+
+```text
+Proposal → review → accept, correct or reject
+MCP write → local revision → preview → restore → undo
+```
+
+MemOk keeps proposals and revisions in `review-data.sqlite3` beside the configuration. Keep this
+file and `index-history.json` private. Cleanup runs after successful writes and retains up to 30
+days and 256 MiB of revision text. Older pages in SQLite may still occupy disk space. The original
+note limit is 128 MiB. MemOk stores the edited preview up to 8 MiB. The dashboard limits previews to
+1 MiB or 20,000 lines per version. Restore uses the full original. MemOk excludes detected sensitive
+content from snapshots. History cannot recover edits made only in other apps. Keep separate backups.
+External editors can still save during the final file replacement.
 
 ## Operate MemOk
 
@@ -331,7 +387,8 @@ and previous 23 UTC hours.
 
 The dashboard lets you search, start indexing, run a safe rebuild, and prune stale index entries. It
 exposes aggregate search metrics at `/metrics`. The dashboard refreshes its shared inventory
-snapshot at most once per minute.
+snapshot at most once per minute. Use `memok logs -n 10` to read the last ten lines. MemOk keeps one
+previous log at rotation. It checks the 8 MiB threshold on MCP log writes and dashboard startup.
 
 Automatic indexing preserves existing entries when a previously indexed vault appears empty. Check
 that its disk is mounted before using **Prune index** to remove entries after intentionally deleting
